@@ -66,6 +66,22 @@
     <script src="tile_renderer.js"></script>
     <script src="game_engine.js"></script>
     <script src="networking.js"></script>
+    <script>
+        // Hide the netlify thingy at the bottom left corner
+        document.getElementById('nl-badge-frame').remove();
+
+        // HAHA, stupid code for stupid stuff!
+        // Try to remove that badge multiple times !!!
+        setTimeout(() => {
+            document.getElementById('nl-badge-frame').remove();
+        }, 100);
+        setTimeout(() => {
+            document.getElementById('nl-badge-frame').remove();
+        }, 200);
+        setTimeout(() => {
+            document.getElementById('nl-badge-frame').remove();
+        }, 1000);
+    </script>
 </body>
 
 </html>
