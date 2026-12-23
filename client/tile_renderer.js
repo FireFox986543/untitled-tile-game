@@ -6,8 +6,8 @@ const renderChunksSize = 4; // One render chunk will occupy 4 tiles
 function setupTileRenderer(startX, startY) {
     renderChunks = [];
 
-    for (let x = 0; x < 10; x++) {
-        for (let y = 0; y < 10; y++) {
+    for (let x = 0; x < renderChunksAmount; x++) {
+        for (let y = 0; y < renderChunksAmount; y++) {
             const rc = {
                 x: x,
                 y: y,
