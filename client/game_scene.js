@@ -157,7 +157,10 @@ class GameScene extends Scene {
             ctx.clip();
         }
 
+        updateDirtyChunks();
+        const renderBgStart = performance.now();
         renderBackground();
+        const renderBgEnd = performance.now();
 
         // Render xy axis lines
         if (this.DEBUG) {
@@ -194,6 +197,7 @@ class GameScene extends Scene {
             ctx.fillText(`Player(xy): ${this.player.position.x.toFixed(2)} ${this.player.position.y.toFixed(2)}`, x, 120);
             ctx.fillText(`Scroll(xy): ${this.scrollX.toFixed(2)} ${this.scrollY.toFixed(2)}`, x, 140);
             ctx.fillText(`Input(x):  ${this.horizontal.toFixed(2)}`, x, 200);
+            ctx.fillText(`Rendering:  ${(renderBgEnd - renderBgStart).toFixed(2)}`, x, 260);
 
             {
                 ctx.textAlign = 'right';
@@ -211,11 +215,11 @@ class GameScene extends Scene {
         if (this.brush > 0) {
             const renderSize = 128;
             const padding = 40;
-            const tile = tileIDToClip(this.brush);
+            const tile = TILE_CLIPS[this.brush - 1];
             const drawX = viewport.viewRight - padding - renderSize;
             const drawY = viewport.viewTop + padding;
 
-            ctx.drawImage(images['tileAtlas'], Math.floor(tile.x) + 0.1, Math.floor(tile.y) + 0.1, Math.floor(tile.width) - 0.2, Math.floor(tile.height) - 0.2, drawX, drawY, renderSize, renderSize);
+            ctx.drawImage(images['tileAtlas'], Math.floor(tile.x) + 0.1, Math.floor(tile.y) + 0.1, 16 - 0.2, 16 - 0.2, drawX, drawY, renderSize, renderSize);
 
             ctx.textAlign = 'center';
             ctx.textBaseline = 'middle';

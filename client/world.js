@@ -1,7 +1,7 @@
 class World {
     static gravity = -9.81;
     static seedDiff = 9007199254740991; // Number.MAX_SAFE_INTEGER
-    
+
     constructor(seed = 0) {
         this.chunks = new Map();
         this.seed = seed;
@@ -11,7 +11,7 @@ class World {
         this.chunks.set(chunk.chunkIdx, chunk);
     }
     getChunk(idx) { return this.chunks.get(idx); }
-    chunkIdxExists(idx) { return this.chunks[idx] != null; }
+    chunkIdxExists(idx) { return this.chunks.has(idx); }
 
     #getChunkSpace(x, y) {
         x = Math.floor(x);
@@ -41,14 +41,22 @@ class World {
     }
 
     getGlobalTileAt(x, y) {
-        const [chunk, cx, cy] = this.#getChunkSpace(x, y);
+        x = Math.floor(x);
+        y = Math.floor(y);
 
         // The coordinates couldn't be mapped onto existing chunks or is at outside of the bounds
+        if (y < 0 || y >= Chunk.chunkSizeY)
+            return 255;
+
+        const chunk = this.getChunk(World.getChunkId(x));
+
         if (chunk == null)
             return 255;
 
+        const localX = (x % Chunk.chunkSizeX + Chunk.chunkSizeX) % Chunk.chunkSizeX;
+
         // Get the tile from that chunk
-        return chunk.chunkTiles[scene.getIdxAtTile(cx, cy)];
+        return chunk.chunkTiles[scene.getIdxAtTile(localX, y)];
     }
     setGlobalTileAt(x, y, tile) {
         const [chunk, cx, cy] = this.#getChunkSpace(x, y);
@@ -59,7 +67,7 @@ class World {
 
         // Set the tile from that chunk
         const idx = scene.getIdxAtTile(cx, cy);
-        if(chunk.chunkTiles[idx] === tile)
+        if (chunk.chunkTiles[idx] === tile)
             return true;
 
         chunk.chunkTiles[idx] = tile;
@@ -78,7 +86,6 @@ class World {
     generateMissingChunks() {
         // Where is the player in chunk ids?
         const chunkBase = scene.player.chunkId;
-        const toRequest = [];
 
         for (let i = -3; i < 3; i++) {
             // "i" is relative to the player
@@ -111,7 +118,7 @@ class SimpleChunkGenerator {
 
         // Generate perlin terrain
         for (let x = 0; x < Chunk.chunkSizeX; x++) {
-            const globalX = World.getXYFromChunkXY(new Vector2(x, 0), chunkIdx).x;
+            const globalX = chunkIdx * Chunk.chunkSizeX + x;
             const groundLevel = Math.floor(fraction(Noise.perlin(globalX / 20 + 23.23454, 10.01, 30.01 + scene.world.seed)) * 40) + 110;
             const dirtAmount = Math.round(pseudo01(x - 354.52, groundLevel + 984.523, -68.654 - scene.world.seed) + 3);
 
@@ -133,7 +140,7 @@ class SimpleChunkGenerator {
 
                         for (let j = 1; j <= 3; j++)
                             if (pseudo01(x + 324.4, groundLevel + 234.342, 43.33 - scene.world.seed) < 0.6)
-                                tilemap[scene.getIdxAtTile(x, groundLevel + j)] = flower;
+                                tilemap[(groundLevel + j) * Chunk.chunkSizeX + x] = flower;
                             else
                                 break;
                     }
@@ -147,27 +154,31 @@ class SimpleChunkGenerator {
                 flower = TILES.SHORT_GRASS;
 
                 if (pseudo01(x + 4856.86, groundLevel + 165.16, -35735.43 + scene.world.seed) < .3)
-                    tilemap[scene.getIdxAtTile(x, groundLevel + 2)] = flower;
+                    tilemap[(groundLevel + 2) * Chunk.chunkSizeX + x] = flower;
+                
             }
 
             for (let y = 0; y < groundLevel; y++)
-                tilemap[scene.getIdxAtTile(x, y)] = (y >= groundLevel - dirtAmount) ? dirtMat : stoneMat;
+                tilemap[y * Chunk.chunkSizeX + x] = (y >= groundLevel - dirtAmount) ? dirtMat : stoneMat;
 
-            tilemap[scene.getIdxAtTile(x, groundLevel)] = grassMat;
+            tilemap[groundLevel * Chunk.chunkSizeX + x] = grassMat; 
 
             if (flower)
-                tilemap[scene.getIdxAtTile(x, groundLevel + 1)] = flower;
+                tilemap[(groundLevel + 1) * Chunk.chunkSizeX + x] = flower; 
 
             tilemap[x] = TILES.BASEROCK;
         }
 
         // Carvers
-        for (let x = 0; x < Chunk.chunkSizeX; x++) {
-            for (let y = 1; y < Chunk.chunkSizeY; y++) {
-                const global = World.getXYFromChunkXY(new Vector2(x, y), chunkIdx)
-                const idx = scene.getIdxAtTile(x, y);
+        for (let y = 1; y < Chunk.chunkSizeY; y++) {
+            const rowOffset = y * Chunk.chunkSizeX;
+            
+            for (let x = 0; x < Chunk.chunkSizeX; x++) {
+                const idx = rowOffset + x;
+                const globalX = chunkIdx * Chunk.chunkSizeX + x;
+                const globalY = y;
 
-                if (Noise.perlin(global.x / 20 + 46.564, global.y / 20 - 846.35, -464.84 + scene.world.seed) < .42 - clamp01(y / 1200))
+                if (Noise.perlin(globalX / 20 + 46.564, globalY / 20 - 846.35, -464.84 + scene.world.seed) < .42 - clamp01(y / 1200))
                     tilemap[idx] = 0;
             }
         }
@@ -240,6 +251,10 @@ const TILEPROPERTIES = Object.freeze({
     [TILES.TORCH]: { solid: false, breakable: true, },
     [TILES.BASEROCK]: { solid: true, breakable: false, },
 });
+const DEFAULT_TILEPROPERTIES = Object.freeze({
+    solid: false,
+    breakable: true
+});
 
 // HELPERS
-function getTileProperties(tileID) { const p = TILEPROPERTIES[tileID]; return p != null ? p : { solid: true, breakable: false }; }
+function getTileProperties(tileID) { return TILEPROPERTIES[tileID] ?? DEFAULT_TILE_PROPERTIES; }

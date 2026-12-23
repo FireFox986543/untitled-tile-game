@@ -1,19 +1,33 @@
 let renderChunks = [];
 let renderChunksToRerender = [];
+let poolOriginX = 0;
+let poolOriginY = 0;
 const renderChunksAmount = 10; // There'll be a 10x10 pooled renderchunks available
 const renderChunksSize = 4; // One render chunk will occupy 4 tiles
+const cachedTileSize = 16;
+const cachedChunkSize = cachedTileSize * renderChunksSize;
+const dirtyChunks = new Set();
+
+const TILE_CLIPS = Array.from({ length: 256 }, (_, i) => ({
+    x: (i % 16) * 16,
+    y: Math.floor(i / 16) * 16
+}));
 
 function setupTileRenderer(startX, startY) {
     renderChunks = [];
+    dirtyChunks.clear();
 
     for (let x = 0; x < renderChunksAmount; x++) {
         for (let y = 0; y < renderChunksAmount; y++) {
             const rc = {
                 x: x,
                 y: y,
-                canvas: new OffscreenCanvas(oneTileScreenSize * renderChunksSize, oneTileScreenSize * renderChunksSize)
+                canvas: new OffscreenCanvas(cachedChunkSize, cachedChunkSize),
+                tileBuffer: new Uint8Array(renderChunksSize * (renderChunksSize + 1)),
             };
 
+            rc.ctx = rc.canvas.getContext('2d');
+            rc.ctx.imageSmoothingEnabled = false;
             renderChunks.push(rc);
         }
     }
@@ -21,38 +35,67 @@ function setupTileRenderer(startX, startY) {
     organizeAt(startX, startY);
 }
 function renderChunk(rc) {
-    const c = rc.canvas.getContext('2d');
-    c.imageSmoothingEnabled = false;
-    const height = oneTileScreenSize * renderChunksSize;
+    const c = rc.ctx;
+    const drawSize = cachedTileSize;
+    const atlas = images.tileAtlas;
+    const tileBuffer = rc.tileBuffer;
+    const size = renderChunksSize;
 
-    c.clearRect(0, 0, height, height);
+    for (let x = 0; x < size; x++) {
+        const globalX = rc.x * size + x;
+        const globalY = rc.y * size + size;
 
-    for (let x = 0; x < renderChunksSize; x++) {
-        for (let y = 0; y < renderChunksSize; y++) {
-            const globalX = rc.x * renderChunksSize + x;
-            const globalY = rc.y * renderChunksSize + (renderChunksSize - 1 - y);
+        tileBuffer[x] = scene.getTileAt(globalX, globalY);
+    }
 
-            const drawX = x * oneTileScreenSize;
-            const drawY = y * oneTileScreenSize;
+    for (let y = 0; y < size; y++) {
+        for (let x = 0; x < size; x++) {
+            const globalX = rc.x * size + x;
+            const globalY = rc.y * size + (size - 1 - y);
 
-            let tileID = scene.getTileAt(globalX, globalY);
+            tileBuffer[(y + 1) * size + x] =
+                scene.getTileAt(globalX, globalY);
+        }
+    }
+
+    c.clearRect(0, 0, cachedChunkSize, cachedChunkSize);
+
+    i = 0;
+    for (let y = 0; y < size; y++) {
+        for (let x = 0; x < size; x++) {
+            const globalX = rc.x * size + x;
+            const globalY = rc.y * size + (size - 1 - y);
+            const i = (y + 1) * size + x;
+            let tileID = tileBuffer[i];
 
             if (tileID === 0)
                 continue;
 
-            tileID = handleTileVariants(globalX, globalY, tileID);
-            let tileThis = tileIDToClip(tileID);
+            const upperNeighbour = tileBuffer[i - size];
+            tileID = handleTileVariants(globalX, globalY, tileID, upperNeighbour);
+            const clip = TILE_CLIPS[tileID - 1];
 
             //c.filter = `brightness(${Math.random() * 100}%)`;
-            c.drawImage(images['tileAtlas'], tileThis.x, tileThis.y, tileThis.width, tileThis.height,
-                drawX, drawY, oneTileScreenSize + 1, oneTileScreenSize + 1);
+            c.drawImage(atlas, clip.x, clip.y, 16, 16, x * drawSize, y * drawSize, drawSize, drawSize);
         }
 
-        c.filter = 'none';
+        // c.filter = 'none';
     }
 }
+function specialMod(a, b) {
+    return ((a % b) + b) % b;
+}
 function getRenderChunk(rcX, rcY) {
-    return renderChunks.find(v => v.x === rcX && v.y === rcY);
+    const ix = specialMod(rcX - poolOriginX, renderChunksAmount);
+    const iy = specialMod(rcY - poolOriginY, renderChunksAmount);
+
+    const rc = renderChunks[ix * renderChunksAmount + iy];
+
+    // Verify that this pool slot actually contains the requested chunk.
+    if (rc.x !== rcX || rc.y !== rcY)
+        return undefined;
+
+    return rc;
 }
 function organizeChunks() {
     const sx = Math.floor(scene.scrollX / renderChunksSize);
@@ -60,25 +103,24 @@ function organizeChunks() {
 
     const limit = renderChunksAmount - 4; // The player should always have atleast 4 render chunks in each direction
 
-    for (let i = 0; i < renderChunks.length; i++) {
-        const rc = renderChunks[i];
+    for (const rc of renderChunks) {
         let changed = false;
 
         if (rc.x < sx - limit) {
-            rc.x += renderChunksAmount;
+            rc.x += Math.ceil((sx - limit - rc.x) / renderChunksAmount) * renderChunksAmount;
             changed = true;
         }
         else if (rc.x > sx + limit) {
-            rc.x -= renderChunksAmount;
+            rc.x -= Math.ceil((rc.x - sx - limit) / renderChunksAmount) * renderChunksAmount;
             changed = true;
         }
 
         if (rc.y < sy - limit) {
-            rc.y += renderChunksAmount;
+            rc.y += Math.ceil((sy - limit - rc.y) / renderChunksAmount) * renderChunksAmount;
             changed = true;
         }
         else if (rc.y > sy + limit) {
-            rc.y -= renderChunksAmount;
+            rc.y -= Math.ceil((rc.y - sy - limit) / renderChunksAmount) * renderChunksAmount;
             changed = true;
         }
 
@@ -88,10 +130,10 @@ function organizeChunks() {
     }
 }
 function organizeAt(startX, startY) {
-    startX = Math.floor(startX / renderChunksSize);
-    startY = Math.floor(startY / renderChunksSize);
-    startX -= Math.floor(renderChunksAmount / 2);
-    startY -= Math.floor(renderChunksAmount / 2);
+    startX = Math.floor(startX / renderChunksSize) - Math.floor(renderChunksAmount / 2);
+    startY = Math.floor(startY / renderChunksSize) - Math.floor(renderChunksAmount / 2);
+    poolOriginX = startX;
+    poolOriginY = startY;
 
     for (let i = 0; i < renderChunksAmount * renderChunksAmount; i++) {
         const x = Math.floor(i / renderChunksAmount);
@@ -106,23 +148,8 @@ function updateTileModification(x, y) {
     const rcX = Math.floor(x / renderChunksSize);
     const rcY = Math.floor(y / renderChunksSize);
 
-    const offsets = [
-        new Vector2(0, 0),
-        new Vector2(0, 1),
-        new Vector2(0, -1),
-        new Vector2(1, 0),
-        new Vector2(-1, 0),
-    ]
-
-    // Update neighbors as well as the current RC
-    // This is to make sure connected tiles work too!
-    for (let i = 0; i < offsets.length; i++) {
-        const o = offsets[i];
-        const c = getRenderChunk(rcX + o.x, rcY + o.y);
-
-        if (c)
-            renderChunk(c);
-    }
+    markChunkDirty(getRenderChunk(rcX, rcY));
+    markChunkDirty(getRenderChunk(rcX, Math.floor((y - 1) / renderChunksSize)));
 }
 
 function renderParallax() {
@@ -144,8 +171,8 @@ function renderParallax() {
     const visibleFirstY = renderSize - (viewport.viewTop - startY);
     const amountY = Math.ceil((viewport.visibleHeight - visibleFirstY) / renderSize) + 1;
 
-    ctx.font = '24px "Jersey 10"';
-    ctx.fillStyle = 'black';
+    //ctx.font = '24px "Jersey 10"';
+    //ctx.fillStyle = 'black';
     ctx.globalAlpha = 1; // Note, we don't care about the scaled alpha, as the background must be opaque!!!
 
     for (let y = 0; y < amountY; y++) {
@@ -191,8 +218,8 @@ function renderBackground() {
     const visibleFirstY = renderSize - (viewport.viewTop - startY);
     const amountY = Math.ceil((viewport.visibleHeight - visibleFirstY) / renderSize) + 1;
 
-    ctx.font = '24px "Jersey 10"';
-    ctx.fillStyle = 'black';
+    //ctx.font = '24px "Jersey 10"';
+    //ctx.fillStyle = 'black';
     ctx.globalAlpha = 1; // Note, we don't care about the scaled alpha, as the background must be opaque!!!
 
     let skipped = 0;
@@ -216,7 +243,7 @@ function renderBackground() {
             /*ctx.fillStyle = `rgb(${pseudo01(tileX, tileY, 23434.34) * 256}, ${pseudo01(tileX, tileY, 532.38) * 256}, ${pseudo01(tileX, tileY, -532.851) * 256})`
             ctx.fillRect(drawX, drawY, renderSize, renderSize);*/
             ctx.drawImage(rc.canvas, Math.floor(drawX), Math.floor(drawY), Math.floor(renderSize + 1), Math.floor(renderSize + 1)); // Overdraw just 1 px to fix stitching issues, it's gone now
-            
+
             /*ctx.fillStyle = 'white';
             ctx.fillText(`${tileX}   ${tileY}`, drawX + 20, startY + renderSize * (y + .5));*/
         }
@@ -228,29 +255,27 @@ function renderBackground() {
     ctx.fillText(`DRAWN ${amountX}   ${amountY}`, 700, 600);
     ctx.fillText(`SKIPPED ${skipped}`, 700, 650);*/
 }
-function tileIDToClip(x) {
-    // Air doesn't get a place in the altas! How dare you?
-    if (x === 0)
-        return Rect.identity;
-    else
-        x--;
-
-    const column = x % 16;
-    const row = Math.floor(x / 16);
-
-    return new Rect(Math.floor(column * 16), Math.floor(row * 16), Math.floor(16), Math.floor(16));
-}
-function handleTileVariants(x, y, t) {
-    const upperNeighbour = scene.getTileAt(x, y + 1);
+function handleTileVariants(x, y, t, u) {
 
     // Handle cacti
-    if (t === TILES.CACTUS && upperNeighbour === TILES.AIR)
+    if (t === TILES.CACTUS && u === TILES.AIR)
         return 256; // Note: 256 cannot be a tile id, but this represents the very last texture in the atlas
     // Handle short grass
-    else if (t === TILES.SHORT_GRASS && upperNeighbour === TILES.SHORT_GRASS)
+    else if (t === TILES.SHORT_GRASS && u === TILES.SHORT_GRASS)
         return 254; // Large grass texture
     else if (t === TILES.DRY_GRASS && fastPseudo(x, y, 64.465, 100) % 3 === 0)
         return 253 // Dry grass second variation texture
 
     return t;
+}
+
+function markChunkDirty(rc) {
+    if (rc)
+        dirtyChunks.add(rc);
+}
+function updateDirtyChunks() {
+    for (const rc of dirtyChunks)
+        renderChunk(rc);
+
+    dirtyChunks.clear();
 }
