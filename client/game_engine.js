@@ -107,10 +107,20 @@ function loop() {
         lastTick = performance.now();
 
         try {
-            if (scene !== null)
+            if (scene !== null) {
                 scene.gameLoop(dt);
-            if (scene !== null)
+
+                if (scene.physicsWorld) {
+                    if (!lastTime) lastTime = lastTick;
+                    const elapsed = Math.min((lastTick - lastTime) / 1000, .05); lastTime = lastTick;
+                    if (!paused && Physics2D.autoStep) {
+                        accumulator += elapsed;
+                        while (accumulator >= FIXED_DT) { step(FIXED_DT); accumulator -= FIXED_DT; }
+                    }
+                }
+
                 scene.render(dt);
+            }
 
             processKeys();
             scene.gameTime += dt;
@@ -273,3 +283,7 @@ function updateUIElements(dt) {
 function animationNow() { return performance.now() / 1000; }
 
 function scaleAlpha(alpha) { return alpha * globalAlpha; }
+
+function setOneTileScale(x = 96) {
+    oneTileScreenSize = PIXELS_PER_UNIT = PX = x;
+}

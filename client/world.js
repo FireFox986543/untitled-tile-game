@@ -257,4 +257,4 @@ const DEFAULT_TILEPROPERTIES = Object.freeze({
 });
 
 // HELPERS
-function getTileProperties(tileID) { return TILEPROPERTIES[tileID] ?? DEFAULT_TILE_PROPERTIES; }
+function getTileProperties(tileID) { return TILEPROPERTIES[tileID] ?? DEFAULT_TILEPROPERTIES; }

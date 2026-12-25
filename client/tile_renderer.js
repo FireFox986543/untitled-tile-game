@@ -101,7 +101,7 @@ function organizeChunks() {
     const sx = Math.floor(scene.scrollX / renderChunksSize);
     const sy = Math.floor(scene.scrollY / renderChunksSize);
 
-    const limit = renderChunksAmount - 4; // The player should always have atleast 4 render chunks in each direction
+    const limit = renderChunksAmount - 4 - 1; // The player should always have atleast 4 render chunks in each direction
 
     for (const rc of renderChunks) {
         let changed = false;

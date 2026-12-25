@@ -9,6 +9,7 @@ class GameScene extends Scene {
     #lastChatMsg;
 
     world;
+    physicsWorld;
     isMultiGame = false;
     chatOpened = false;
     chat = [];
@@ -69,13 +70,22 @@ class GameScene extends Scene {
 
             let selectedTile = new Vector2(Math.floor(revTranslateX(mousePosition.x)), Math.floor(revTranslateY(mousePosition.y)));
             if (getMouseButton(0)) {
-                if (this.setTileAt(selectedTile.x, selectedTile.y, this.brush) && this.isMultiGame) {
-                    const x = multiGame.tileChanges.find(c => c.x === selectedTile.x && c.y === selectedTile.y);
+                if (this.setTileAt(selectedTile.x, selectedTile.y, this.brush)) {
+                    this.physicsWorld.notifyTerrainChanged({
+                        x: selectedTile.x,
+                        y: selectedTile.y,
+                        width: 1,
+                        height: 1
+                    });
 
-                    if (x)
-                        x.to = this.brush;
-                    else
-                        multiGame.tileChanges.push({ x: selectedTile.x, y: selectedTile.y, to: this.brush });
+                    if (this.isMultiGame) {
+                        const x = multiGame.tileChanges.find(c => c.x === selectedTile.x && c.y === selectedTile.y);
+
+                        if (x)
+                            x.to = this.brush;
+                        else
+                            multiGame.tileChanges.push({ x: selectedTile.x, y: selectedTile.y, to: this.brush });
+                    }
                 }
             }
             else if (getKeyDown(KeyCode.KeyE)) {
@@ -102,6 +112,8 @@ class GameScene extends Scene {
 
         updateEntities(dt);
 
+        scene.physicsWorld.step();
+
         if (Math.abs(this.player.position.x - this.scrollX) > 10) {
             this.scrollX = this.player.position.x;
             this.scrollY = this.player.position.y;
@@ -115,12 +127,12 @@ class GameScene extends Scene {
         this.scrollY = clamp(this.scrollY, vwH2, 256 - vwH2);
 
         /*let scale = 1;
-
+        
         if (getKey(KeyCode.KeyShift))
             scale = 4;
         else if (getKey(KeyCode.KeyControl))
             scale = 1000;
-
+        
         if (getKey(KeyCode.KeyArrowUp))
             this.scrollY += dt * scale;
         if (getKey(KeyCode.KeyArrowDown))
@@ -182,6 +194,8 @@ class GameScene extends Scene {
         ctx.fillStyle = 'rgba(255, 255, 255, 0.3)';
         ctx.fillRect(onScreen.x, onScreen.y - oneTileScreenSize, oneTileScreenSize, oneTileScreenSize);
 
+        this.renderPhysics();
+
         // Render entities
         const culled = renderEntities(dt);
 
@@ -237,7 +251,7 @@ class GameScene extends Scene {
             for (let y = 0; y < renderChunksAmount; y++) {
                 const idx = x * renderChunksAmount + y;
                 const rc = renderChunks[idx];
-
+    
                 ctx.fillStyle = 'green';
                 ctx.font = '24px Arial';
                 ctx.fillText(`${rc.x}  ${rc.y}`, x * 70 + 100 + viewport.viewLeft, y * 70 + 300);
@@ -295,7 +309,7 @@ class GameScene extends Scene {
             const startX = 4.5;
             let startY = 140;
             for (let y = 255; y >= 0; y--) {
-                if(getTileProperties(this.getTileAt(startX, y)).solid) {
+                if (getTileProperties(this.getTileAt(startX, y)).solid) {
                     startY = y + 1.9;
                     break;
                 }
@@ -311,6 +325,26 @@ class GameScene extends Scene {
 
         if (!this.isMultiGame)
             setupTileRenderer(this.scrollX, this.scrollY);
+
+        Physics2D.autoStep = false;
+        this.physicsWorld = Physics2D.world;
+        this.physicsWorld.clear();
+        this.physicsWorld.setGroundEnabled(false);
+        this.physicsWorld.setTileTerrain({
+            tileSize: 1,
+            chunkSize: 16,
+
+            getTile(x, y) {
+                return scene.world.getGlobalTileAt(x, y);
+            },
+
+            isSolid(tile) {
+                return getTileProperties(tile).solid;
+            },
+
+            friction: 0.8,
+            restitution: 0
+        });
     }
 
     processReceivedChunks() {
@@ -465,5 +499,99 @@ class GameScene extends Scene {
         }
 
         return ['white', false];
+    }
+
+    renderPhysics() {
+        const _isCulled = b => { const x = this.physicsWorld.getAABB(b); const p = translatePoint(x.minX, x.minY); const e = translatePoint(x.maxX, x.maxY).subtr(p); return isCulled(p, e); }
+
+        for (const entity of this.physicsWorld.staticColliders) {
+            for (const shape of staticShapes(entity)) {
+                if (!_isCulled(shape))
+                    if (shape.type === "circle") {
+                        const c = translatePoint({ x: shape.x, y: shape.y });
+                        const r = shape.radius * PX;
+                        ctx.beginPath();
+                        ctx.arc(c.x, c.y, r, 0, TAU);
+                        ctx.fillStyle = "#71879b";
+                        ctx.fill();
+                        ctx.strokeStyle = "#0b1420";
+                        ctx.lineWidth = 1.5;
+                        ctx.stroke();
+                    }
+                    else {
+                        const vs = vertices(shape).map(translatePoint);
+                        ctx.beginPath();
+                        ctx.moveTo(vs[0].x, vs[0].y);
+
+                        for (let i = 1; i < 4; i++)
+                            ctx.lineTo(vs[i].x, vs[i].y);
+
+                        ctx.closePath();
+                        ctx.fillStyle = "#71879b";
+                        ctx.fill();
+                        ctx.strokeStyle = "#0b1420";
+                        ctx.lineWidth = 1.5;
+                        ctx.stroke();
+                    }
+            }
+        }
+        // Draw ropes behind rigid bodies, using a smoothed polyline through XPBD particles.
+        for (const rope of this.physicsWorld.ropes) {
+            const ps = rope.particles;
+            if (ps.length < 2) continue;
+            ctx.beginPath();
+            const first = translatePoint(ps[0]); ctx.moveTo(first.x, first.y);
+            for (let i = 1; i < ps.length - 1; i++) {
+                const a = translatePoint(ps[i]), b = translatePoint(ps[i + 1]);
+                const mid = { x: (a.x + b.x) * .5, y: (a.y + b.y) * .5 };
+                ctx.quadraticCurveTo(a.x, a.y, mid.x, mid.y);
+            }
+            const last = translatePoint(ps[ps.length - 1]); ctx.lineTo(last.x, last.y);
+            ctx.strokeStyle = "#d8b47a";
+            ctx.lineWidth = Math.max(2, rope.radius * 2 * PX);
+            ctx.lineCap = "round"; ctx.lineJoin = "round"; ctx.stroke();
+            ctx.strokeStyle = "#fff2d0";
+            ctx.lineWidth = Math.max(1, rope.radius * .65 * PX); ctx.stroke();
+        }
+
+        for (const b of this.physicsWorld.bodies) {
+            if (b.type === "compound") {
+                for (const part of getColliders(b)) {
+                    const vs = vertices(part).map(translatePoint);
+                    ctx.beginPath(); ctx.moveTo(vs[0].x + 4, vs[0].y + 5);
+                    for (let i = 1; i < 4; i++)ctx.lineTo(vs[i].x + 4, vs[i].y + 5);
+                    ctx.closePath(); ctx.fillStyle = "#0006"; ctx.fill();
+                    ctx.beginPath(); ctx.moveTo(vs[0].x, vs[0].y);
+                    for (let i = 1; i < 4; i++)ctx.lineTo(vs[i].x, vs[i].y);
+                    ctx.closePath(); ctx.fillStyle = b.color; ctx.fill();
+                    ctx.strokeStyle = "#0b1420";
+                    ctx.lineWidth = 1.5; ctx.stroke();
+                }
+                continue;
+            }
+            if (b.type === "circle") {
+                const c = translatePoint({ x: b.x, y: b.y }), r = b.radius * PX;
+                ctx.beginPath(); ctx.arc(c.x + 4, c.y + 5, r, 0, TAU); ctx.fillStyle = "#0006"; ctx.fill();
+                ctx.beginPath(); ctx.arc(c.x, c.y, r, 0, TAU); ctx.fillStyle = b.isStatic ? "#71879b" : b.color; ctx.fill();
+                ctx.strokeStyle = "#0b1420"; ctx.lineWidth = 1.5; ctx.stroke();
+                ctx.beginPath(); ctx.moveTo(c.x, c.y); ctx.lineTo(c.x - Math.sin(b.angle) * r * .68, c.y - Math.cos(b.angle) * r * .68); ctx.strokeStyle = "#ffffff99"; ctx.lineWidth = 2; ctx.stroke();
+                continue;
+            }
+            const vs = vertices(b).map(translatePoint);
+            ctx.beginPath(); ctx.moveTo(vs[0].x + 4, vs[0].y + 5);
+            for (let i = 1; i < 4; i++)ctx.lineTo(vs[i].x + 4, vs[i].y + 5);
+            ctx.closePath(); ctx.fillStyle = "#0006"; ctx.fill();
+            ctx.beginPath(); ctx.moveTo(vs[0].x, vs[0].y);
+            for (let i = 1; i < 4; i++)ctx.lineTo(vs[i].x, vs[i].y);
+            ctx.closePath(); ctx.fillStyle = b.color; ctx.fill();
+            ctx.strokeStyle = "#0b1420";
+            ctx.lineWidth = 1.5; ctx.stroke();
+
+            // Small orientation marker makes rotation easier to see.
+            const center = translatePoint({ x: b.x, y: b.y });
+            const nose = translatePoint(localToWorld(b, { x: 0, y: b.h * .34 }));
+            ctx.beginPath(); ctx.moveTo(center.x, center.y); ctx.lineTo(nose.x, nose.y);
+            ctx.strokeStyle = "#ffffff99"; ctx.lineWidth = 2; ctx.stroke();
+        }
     }
 }
