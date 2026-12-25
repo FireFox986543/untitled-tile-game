@@ -78,6 +78,7 @@ RigidBody2D.prototype.sleep = function () { if (!this.isStatic && !this.isKinema
 RigidBody2D.prototype.getWorldPoint = function (local) { return localToWorld(this, local); };
 RigidBody2D.prototype.getLocalPoint = function (point) { return worldToLocal(this, point); };
 RigidBody2D.prototype.destroy = function () { removeBody(this); return this; };
+RigidBody2D.prototype.collideWithRopes = true;
 Object.defineProperties(RigidBody2D.prototype, {
     position: { get() { return { x: this.x, y: this.y }; }, set(v) { this.x = Number(v?.x) || 0; this.y = Number(v?.y) || 0; if (this.isStatic) staticBVHDirty = true; wakeBody(this); } },
     velocity: { get() { return { x: this.vx, y: this.vy }; }, set(v) { this.setVelocity(v); } },
@@ -85,7 +86,9 @@ Object.defineProperties(RigidBody2D.prototype, {
     angularVelocity: { get() { return this.omega; }, set(v) { this.setAngularVelocity(v); } },
     rotation: { get() { return this.angle; }, set(v) { this.angle = Number(v) || 0; if (this.isStatic) staticBVHDirty = true; wakeBody(this); } },
     bodyType: { get() { return this.isStatic ? "static" : this.isKinematic ? "kinematic" : "dynamic"; }, set(v) { setBodyType(this, v); } },
-    isAwake: { get() { return !this.sleeping && !this.isStatic; } }
+    isAwake: { get() { return !this.sleeping && !this.isStatic; } },
+    // True when the most recent physics substep found an upward-facing support contact.
+    isGrounded: { get() { return !!this.grounded; } }
 });
 function attachBodyAPI(b) {
     Object.setPrototypeOf(b, RigidBody2D.prototype);
@@ -817,7 +820,7 @@ function getSurfacePoint(body, worldPoint) {
     return best ? localToWorld(body, best) : worldPoint;
 }
 
-function createRope(bodyA, worldA, bodyB, worldB) {
+function createRope(bodyA, worldA, bodyB, worldB, colorInner = '#fff2d0', colorOuter = '#d8b47a') {
     if (!bodyA || !bodyB || bodyA === bodyB) return false;
     const distance = length(sub(worldB, worldA));
     if (!Number.isFinite(distance) || distance < 8 / PX) return false;
@@ -837,7 +840,9 @@ function createRope(bodyA, worldA, bodyB, worldB) {
         compliance: ROPE_COMPLIANCE, anchorCompliance: ROPE_ANCHOR_COMPLIANCE,
         damping: .997, iterations: ROPE_ITERATIONS, radius: ROPE_PARTICLE_RADIUS,
         a: { body: bodyA, local: worldToLocal(bodyA, worldA) },
-        b: { body: bodyB, local: worldToLocal(bodyB, worldB) }
+        b: { body: bodyB, local: worldToLocal(bodyB, worldB) },
+        colorInner: colorInner,
+        colorOuter: colorOuter,
     };
     ropes.push(rope);
     wakeBody(bodyA); wakeBody(bodyB);
@@ -968,6 +973,8 @@ function simulateRopes(dt) {
                 if (groundEnabled && p.y - rope.radius < groundY) p.y = groundY + rope.radius;
                 const particleAABB = { minX: p.x - rope.radius, minY: p.y - rope.radius, maxX: p.x + rope.radius, maxY: p.y + rope.radius };
                 for (const body of queryDynamicBodies(particleAABB, [])) {
+                    if (!body.collideWithRopes) continue;
+
                     // Ignore the immediate attachment neighborhood so a rope endpoint
                     // placed on a surface is not pushed off its own anchor body.
                     if (body === rope.a.body && i <= 2) continue;
@@ -1019,7 +1026,28 @@ function simulateRopes(dt) {
     perf.ropes = smoothPerf(perf.ropes, performance.now() - ropeStart);
 }
 
+// Contact normals point from A to B. Therefore A is supported when the
+// normal points downward, while B is supported when it points upward.
+// A 0.55 threshold accepts slopes up to roughly 57 degrees but rejects walls.
+function updateGroundedFromContacts(contacts) {
+    const MIN_SUPPORT_NORMAL_Y = 0.55;
+    for (const contact of contacts) {
+        if (contact.a && !contact.a.isStatic && !contact.a.isKinematic &&
+            contact.normal.y <= -MIN_SUPPORT_NORMAL_Y) {
+            contact.a.grounded = true;
+        }
+        if (contact.b && !contact.b.isStatic && !contact.b.isKinematic &&
+            contact.normal.y >= MIN_SUPPORT_NORMAL_Y) {
+            contact.b.grounded = true;
+        }
+    }
+}
+
 function simulateSubstep(dt) {
+    // Grounding is derived from real solver contacts each substep, never from
+    // velocity transitions. Reset first so a body cannot retain stale support.
+    for (const b of bodies) b.grounded = false;
+
     // Tile data is authoritative but stable during a synchronous substep. Cache
     // queried cells/chunk metadata across velocity, position and rope passes.
     terrainTileStepCache.clear(); terrainChunkInfoStepCache.clear();
@@ -1050,6 +1078,7 @@ function simulateSubstep(dt) {
         b.vx *= .9995; b.vy *= .9995; b.omega *= .999;
     }
     let contacts = collectContacts();
+    updateGroundedFromContacts(contacts);
     // A sleeping body in a fully sleeping/static contact island must remain
     // untouched: replaying cached impulses against a zeroed velocity can kick
     // it awake every frame. Any contact with an awake dynamic body was already
@@ -1076,6 +1105,7 @@ function simulateSubstep(dt) {
     // Position correction is cheaper and uses a refreshed broad phase each pass.
     for (let i = 0; i < POSITION_ITERATIONS; i++) {
         contacts = collectContacts("position");
+        updateGroundedFromContacts(contacts);
         contacts = contacts.filter(c => !(c.a.sleeping && (!c.b || c.b.sleeping)));
         for (const c of contacts) solvePosition(c);
     }
@@ -1208,11 +1238,11 @@ const worldAPI = {
         return makeStaticEntity({ ...options, parts }, "compound");
     },
     removeStaticCollider(collider) { if (!collider) return; staticColliders = staticColliders.filter(c => c !== collider); ropes = ropes.filter(r => r.a.body !== collider && r.b.body !== collider); if (selectedRope && !ropes.includes(selectedRope)) selectedRope = null; if (ropeCreation?.first?.body === collider) ropeCreation = null; staticBVHDirty = true; contactCache.clear(); },
-    createRope(bodyA, worldPointA, bodyB, worldPointB) {
+    createRope(bodyA, worldPointA, bodyB, worldPointB, colorInner = '#fff2d0', colorOuter = '#d8b47a') {
         if ((!bodies.includes(bodyA) && !staticColliders.includes(bodyA)) || (!bodies.includes(bodyB) && !staticColliders.includes(bodyB))) throw new Error("Both rope endpoints must belong to this world.");
         if (bodyA === bodyB) throw new Error("Rope endpoints must use two different bodies.");
         const previousCount = ropes.length;
-        const created = createRope(bodyA, worldPointA, bodyB, worldPointB);
+        const created = createRope(bodyA, worldPointA, bodyB, worldPointB, colorInner, colorOuter);
         if (!created || ropes.length === previousCount) throw new Error("Rope could not be created; check that the anchors are at least 0.083 world units apart.");
         return ropes[ropes.length - 1];
     },
@@ -1227,7 +1257,7 @@ const worldAPI = {
     },
 };
 const Physics2D = {
-    version: "0.5.0",
+    version: "0.5.1",
     // Set false when an external game loop will call world.step(dt) itself.
     autoStep: true,
     RigidBody: RigidBody2D,

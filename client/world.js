@@ -96,6 +96,172 @@ class World {
                 this.addChunk(SimpleChunkGenerator.generateTestChunk(globalId));
         }
     }
+
+    handleDisconnection(x, y) {
+        const n0 = !!getTileProperties(this.getGlobalTileAt(x, y + 1)).solid;
+        const n1 = !!getTileProperties(this.getGlobalTileAt(x + 1, y)).solid;
+        const n2 = !!getTileProperties(this.getGlobalTileAt(x, y - 1)).solid;
+        const n3 = !!getTileProperties(this.getGlobalTileAt(x - 1, y)).solid;
+
+        // Atleast it has 2 connections, we can check if it did remove something
+        if (n0 + n1 + n2 + n3 >= 2) {
+            const size = 31;
+            const half = Math.floor(size / 2);
+            const totalSize = size * size;
+            const solid = new Uint8Array(totalSize);
+            const visited = new Uint8Array(totalSize);
+            const bodies = [];
+
+            const greedy = (i, offsetX, offsetY, bodies) => {
+                let width = 1;
+                let height = 1;
+                const x = i % size;
+                const y = Math.floor(i / size);
+
+                // Consume the origin node
+                solid[i] = 0;
+                this.setGlobalTileAt(offsetX + x, offsetY + y, 0);
+
+                // Expand right
+                for (let eX = x + 1; eX < size; eX++) {
+                    const thisI = y * size + eX;
+
+                    if (solid[thisI] === 1 && visited[thisI] === 1) {
+                        width++;
+                        // Consume this one, as this is also guaranteed
+                        solid[thisI] = 0;
+                        this.setGlobalTileAt(offsetX + eX, offsetY + y, 0);
+                    }
+                    else
+                        break;
+                }
+
+                // Expand up
+                for (let eY = y + 1; eY < size; eY++) {
+                    let stop = false;
+
+                    // Expand right
+                    for (let eX = 0; eX < width; eX++) {
+                        const thisI = eY * size + x + eX;
+
+                        if (!(solid[thisI] === 1 && visited[thisI] === 1)) {
+                            stop = true;
+                            break;
+                        }
+                    }
+
+                    if (stop)
+                        break;
+
+                    // If we moved right here, then we can consume this column too
+                    for (let r = 0; r < width; r++) {
+                        solid[eY * size + x + r] = 0;
+                        this.setGlobalTileAt(offsetX + x + r, offsetY + eY, 0);
+                    }
+
+                    height++;
+                }
+
+                bodies.push({ x: offsetX + x, y: offsetY + y, w: width, h: height });
+                return width;
+            }
+
+            for (let ix = 0; ix < size; ix++) {
+                for (let iy = 0; iy < size; iy++) {
+                    const i = iy * size + ix;
+                    solid[i] = getTileProperties(this.getGlobalTileAt(ix - half + x, iy - half + y)).solid ? 1 : 0;
+                }
+            }
+
+            const center = half * size + half;
+            solid[center] = 0;
+            let reachedBoundary = false;
+
+            const floodFill = (i) => {
+                if (i < 0 || i >= totalSize) {
+                    reachedBoundary = true;
+                    return;
+                }
+
+                if (solid[i] === 0 || visited[i] === 1)
+                    return;
+
+                visited[i] = 1;
+                floodFill(i + 1); // Right
+                floodFill(i - 1); // Left
+                floodFill(i + size); // Up
+                floodFill(i - size); // Down
+            };
+
+            // Upper, right, bottom and left neighbours to check
+            const checks = [center + size, center + 1, center - size, center - 1];
+            let first = true;
+
+            checks.forEach(c => {
+                if (!first)
+                    visited.fill(0);
+
+                if (solid[c] === 1) {
+                    floodFill(c);
+
+                    if (!reachedBoundary) {
+                        const startX = -half + x;
+                        const startY = -half + y;
+                        const thisBodies = [];
+
+                        for (let i = 0; i < totalSize; i++) {
+                            if (visited[i] === 1 && solid[i] === 1) {
+                                i += greedy(i, startX, startY, thisBodies) - 1;
+                            }
+                        }
+
+                        if (thisBodies.length > 0)
+                            bodies.push(thisBodies);
+                    }
+
+                    reachedBoundary = false;
+                    first = false;
+                }
+            });
+
+            if (bodies.length === 0)
+                return;
+
+            bodies.forEach(b => {
+                let totalArea = 0;
+                let cx = 0;
+                let cy = 0;
+
+                for (const o of b) {
+                    const w = o.w;
+                    const h = o.h;
+                    const area = w * h;
+
+                    totalArea += area;
+                    cx += (o.x + w * 0.5) * area;
+                    cy += (o.y + h * 0.5) * area;
+                }
+
+                cx /= totalArea;
+                cy /= totalArea;
+
+                const parts = b.map(o => ({
+                    x: o.x + o.w * 0.5 - cx,
+                    y: o.y + o.h * 0.5 - cy,
+                    w: o.w,
+                    h: o.h
+                }));
+
+                return scene.physicsWorld.createCompound({
+                    x: cx,
+                    y: cy,
+                    parts,
+                    mass: totalArea,
+                    bodyType: "dynamic"
+                });
+            });
+        }
+    }
 }
 
 class Chunk {
@@ -155,16 +321,16 @@ class SimpleChunkGenerator {
 
                 if (pseudo01(x + 4856.86, groundLevel + 165.16, -35735.43 + scene.world.seed) < .3)
                     tilemap[(groundLevel + 2) * Chunk.chunkSizeX + x] = flower;
-                
+
             }
 
             for (let y = 0; y < groundLevel; y++)
                 tilemap[y * Chunk.chunkSizeX + x] = (y >= groundLevel - dirtAmount) ? dirtMat : stoneMat;
 
-            tilemap[groundLevel * Chunk.chunkSizeX + x] = grassMat; 
+            tilemap[groundLevel * Chunk.chunkSizeX + x] = grassMat;
 
             if (flower)
-                tilemap[(groundLevel + 1) * Chunk.chunkSizeX + x] = flower; 
+                tilemap[(groundLevel + 1) * Chunk.chunkSizeX + x] = flower;
 
             tilemap[x] = TILES.BASEROCK;
         }
@@ -172,7 +338,7 @@ class SimpleChunkGenerator {
         // Carvers
         for (let y = 1; y < Chunk.chunkSizeY; y++) {
             const rowOffset = y * Chunk.chunkSizeX;
-            
+
             for (let x = 0; x < Chunk.chunkSizeX; x++) {
                 const idx = rowOffset + x;
                 const globalX = chunkIdx * Chunk.chunkSizeX + x;

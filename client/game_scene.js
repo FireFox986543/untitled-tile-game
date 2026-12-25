@@ -86,6 +86,10 @@ class GameScene extends Scene {
                         else
                             multiGame.tileChanges.push({ x: selectedTile.x, y: selectedTile.y, to: this.brush });
                     }
+                    else {
+                        if (this.brush === 0)
+                            this.world.handleDisconnection(selectedTile.x, selectedTile.y);
+                    }
                 }
             }
             else if (getKeyDown(KeyCode.KeyE)) {
@@ -291,6 +295,26 @@ class GameScene extends Scene {
         this.#sceneStart = animationNow();
         this.world = new World();
 
+        Physics2D.autoStep = false;
+        this.physicsWorld = Physics2D.world;
+        this.physicsWorld.clear();
+        this.physicsWorld.setGroundEnabled(false);
+        this.physicsWorld.setTileTerrain({
+            tileSize: 1,
+            chunkSize: 16,
+
+            getTile(x, y) {
+                return scene.world.getGlobalTileAt(x, y);
+            },
+
+            isSolid(tile) {
+                return getTileProperties(tile).solid;
+            },
+
+            friction: 0.8,
+            restitution: 0
+        });
+
         if (this.isMultiGame) {
             multiGame.onClose = () => {
                 this.#loadMenu();
@@ -315,7 +339,7 @@ class GameScene extends Scene {
                 }
             }
 
-            this.player = new PlayerEntity(new Vector2(startX, startY), 6);
+            this.player = new PlayerEntity(new Vector2(startX, startY), 8);
         }
 
         this.entities.push(this.player);
@@ -325,26 +349,6 @@ class GameScene extends Scene {
 
         if (!this.isMultiGame)
             setupTileRenderer(this.scrollX, this.scrollY);
-
-        Physics2D.autoStep = false;
-        this.physicsWorld = Physics2D.world;
-        this.physicsWorld.clear();
-        this.physicsWorld.setGroundEnabled(false);
-        this.physicsWorld.setTileTerrain({
-            tileSize: 1,
-            chunkSize: 16,
-
-            getTile(x, y) {
-                return scene.world.getGlobalTileAt(x, y);
-            },
-
-            isSolid(tile) {
-                return getTileProperties(tile).solid;
-            },
-
-            friction: 0.8,
-            restitution: 0
-        });
     }
 
     processReceivedChunks() {
@@ -502,7 +506,24 @@ class GameScene extends Scene {
     }
 
     renderPhysics() {
-        const _isCulled = b => { const x = this.physicsWorld.getAABB(b); const p = translatePoint(x.minX, x.minY); const e = translatePoint(x.maxX, x.maxY).subtr(p); return isCulled(p, e); }
+        const _isAABBCulled = aabb => {
+            const p1 = translatePoint(aabb.minX, aabb.minY);
+            const p2 = translatePoint(aabb.maxX, aabb.maxY);
+
+            const p = {
+                x: Math.min(p1.x, p2.x),
+                y: Math.min(p1.y, p2.y)
+            };
+
+            const e = {
+                x: Math.abs(p2.x - p1.x),
+                y: Math.abs(p2.y - p1.y)
+            };
+
+            return isCulled(p, e);
+        };
+        const _isCulled = b =>
+            b.noRender || _isAABBCulled(this.physicsWorld.getAABB(b));
 
         for (const entity of this.physicsWorld.staticColliders) {
             for (const shape of staticShapes(entity)) {
@@ -539,6 +560,20 @@ class GameScene extends Scene {
         for (const rope of this.physicsWorld.ropes) {
             const ps = rope.particles;
             if (ps.length < 2) continue;
+
+            let minX = Infinity, minY = Infinity;
+            let maxX = -Infinity, maxY = -Infinity;
+
+            for (const particle of ps) {
+                minX = Math.min(minX, particle.x);
+                minY = Math.min(minY, particle.y);
+                maxX = Math.max(maxX, particle.x);
+                maxY = Math.max(maxY, particle.y);
+            }
+
+            if (_isAABBCulled({ minX, minY, maxX, maxY }))
+                continue;
+
             ctx.beginPath();
             const first = translatePoint(ps[0]); ctx.moveTo(first.x, first.y);
             for (let i = 1; i < ps.length - 1; i++) {
@@ -547,14 +582,17 @@ class GameScene extends Scene {
                 ctx.quadraticCurveTo(a.x, a.y, mid.x, mid.y);
             }
             const last = translatePoint(ps[ps.length - 1]); ctx.lineTo(last.x, last.y);
-            ctx.strokeStyle = "#d8b47a";
+            ctx.strokeStyle = rope.colorOuter || "#d8b47a";
             ctx.lineWidth = Math.max(2, rope.radius * 2 * PX);
             ctx.lineCap = "round"; ctx.lineJoin = "round"; ctx.stroke();
-            ctx.strokeStyle = "#fff2d0";
+            ctx.strokeStyle = rope.colorInner || "#fff2d0";
             ctx.lineWidth = Math.max(1, rope.radius * .65 * PX); ctx.stroke();
         }
 
         for (const b of this.physicsWorld.bodies) {
+            if (_isCulled(b))
+                continue;
+
             if (b.type === "compound") {
                 for (const part of getColliders(b)) {
                     const vs = vertices(part).map(translatePoint);
