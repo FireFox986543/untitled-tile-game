@@ -118,6 +118,8 @@ class GameScene extends Scene {
 
         scene.physicsWorld.step();
 
+        scene.world.update();
+
         if (Math.abs(this.player.position.x - this.scrollX) > 10) {
             this.scrollX = this.player.position.x;
             this.scrollY = this.player.position.y;
@@ -198,7 +200,7 @@ class GameScene extends Scene {
         ctx.fillStyle = 'rgba(255, 255, 255, 0.3)';
         ctx.fillRect(onScreen.x, onScreen.y - oneTileScreenSize, oneTileScreenSize, oneTileScreenSize);
 
-        this.renderPhysics();
+        const physicsDebug = this.renderPhysics();
 
         // Render entities
         const culled = renderEntities(dt);
@@ -216,6 +218,7 @@ class GameScene extends Scene {
             ctx.fillText(`Scroll(xy): ${this.scrollX.toFixed(2)} ${this.scrollY.toFixed(2)}`, x, 140);
             ctx.fillText(`Input(x):  ${this.horizontal.toFixed(2)}`, x, 200);
             ctx.fillText(`Rendering:  ${(renderBgEnd - renderBgStart).toFixed(2)}`, x, 260);
+            ctx.fillText(`Physics render:  ${physicsDebug}`, x, 320);
 
             {
                 ctx.textAlign = 'right';
@@ -381,6 +384,7 @@ class GameScene extends Scene {
         if (text.startsWith('.')) {
             if (text === '.fly') {
                 scene.player.flyHack = !scene.player.flyHack;
+                scene.player.physicsBody.collisionsEnabled = !scene.player.flyHack;
                 this.addToChat(`§rHACK: fly hack is turned ${scene.player.flyHack ? 'ON' : 'OFF'}`);
 
                 this.chatCatcher.setText('');
@@ -516,18 +520,23 @@ class GameScene extends Scene {
             };
 
             const e = {
-                x: Math.abs(p2.x - p1.x),
-                y: Math.abs(p2.y - p1.y)
+                width: Math.abs(p2.x - p1.x),
+                height: Math.abs(p2.y - p1.y)
             };
 
-            return isCulled(p, e);
+            return /*isCulled(p, e)*/ false;
         };
-        const _isCulled = b =>
-            b.noRender || _isAABBCulled(this.physicsWorld.getAABB(b));
+        const _isCulled = b => b.noRender || _isAABBCulled(this.physicsWorld.getAABB(b));
+
+        let renderedObjects = 0, renderedShapes = 0, renderedRopes = 0;
+        let totalObjects = 0, totalShapes = 0, totalRopes = 0;
 
         for (const entity of this.physicsWorld.staticColliders) {
             for (const shape of staticShapes(entity)) {
-                if (!_isCulled(shape))
+                if (!_isCulled(shape)) {
+                    renderedObjects++;
+                    renderedShapes++;
+
                     if (shape.type === "circle") {
                         const c = translatePoint({ x: shape.x, y: shape.y });
                         const r = shape.radius * PX;
@@ -554,6 +563,10 @@ class GameScene extends Scene {
                         ctx.lineWidth = 1.5;
                         ctx.stroke();
                     }
+                }
+
+                totalObjects++;
+                totalShapes++;
             }
         }
         // Draw ropes behind rigid bodies, using a smoothed polyline through XPBD particles.
@@ -571,8 +584,12 @@ class GameScene extends Scene {
                 maxY = Math.max(maxY, particle.y);
             }
 
+            totalRopes++;
+
             if (_isAABBCulled({ minX, minY, maxX, maxY }))
                 continue;
+
+            renderedRopes++;
 
             ctx.beginPath();
             const first = translatePoint(ps[0]); ctx.moveTo(first.x, first.y);
@@ -589,12 +606,42 @@ class GameScene extends Scene {
             ctx.lineWidth = Math.max(1, rope.radius * .65 * PX); ctx.stroke();
         }
 
+        const tf = ctx.getTransform();
         for (const b of this.physicsWorld.bodies) {
+            totalObjects++;
+
             if (_isCulled(b))
                 continue;
 
-            if (b.type === "compound") {
+            renderedObjects++;
+
+            if (b.canvasId !== undefined) {
+                // Custom detached tiles
+                const data = scene.world.freeObjectsCanvases[b.canvasId];
+
+                if (data) {
+                    ctx.save();
+
+                    ctx.translate(translateX(b.x), translateY(b.y));
+                    ctx.rotate(-b.angle);
+
+                    ctx.drawImage(
+                        data.canvas,
+                        b.textureOffsetX * oneTileScreenSize,
+                        b.textureOffsetY * oneTileScreenSize,
+                        data.extentsX * oneTileScreenSize,
+                        data.extentsY * oneTileScreenSize
+                    );
+
+                    ctx.restore();
+                }
+
+                continue;
+            }
+            else if (b.type === "compound") {
                 for (const part of getColliders(b)) {
+                    renderedShapes++;
+                    totalShapes++;
                     const vs = vertices(part).map(translatePoint);
                     ctx.beginPath(); ctx.moveTo(vs[0].x + 4, vs[0].y + 5);
                     for (let i = 1; i < 4; i++)ctx.lineTo(vs[i].x + 4, vs[i].y + 5);
@@ -605,9 +652,12 @@ class GameScene extends Scene {
                     ctx.strokeStyle = "#0b1420";
                     ctx.lineWidth = 1.5; ctx.stroke();
                 }
+
                 continue;
             }
             if (b.type === "circle") {
+                renderedShapes++;
+                totalShapes++;
                 const c = translatePoint({ x: b.x, y: b.y }), r = b.radius * PX;
                 ctx.beginPath(); ctx.arc(c.x + 4, c.y + 5, r, 0, TAU); ctx.fillStyle = "#0006"; ctx.fill();
                 ctx.beginPath(); ctx.arc(c.x, c.y, r, 0, TAU); ctx.fillStyle = b.isStatic ? "#71879b" : b.color; ctx.fill();
@@ -615,6 +665,8 @@ class GameScene extends Scene {
                 ctx.beginPath(); ctx.moveTo(c.x, c.y); ctx.lineTo(c.x - Math.sin(b.angle) * r * .68, c.y - Math.cos(b.angle) * r * .68); ctx.strokeStyle = "#ffffff99"; ctx.lineWidth = 2; ctx.stroke();
                 continue;
             }
+            renderedShapes++;
+            totalShapes++;
             const vs = vertices(b).map(translatePoint);
             ctx.beginPath(); ctx.moveTo(vs[0].x + 4, vs[0].y + 5);
             for (let i = 1; i < 4; i++)ctx.lineTo(vs[i].x + 4, vs[i].y + 5);
@@ -631,5 +683,7 @@ class GameScene extends Scene {
             ctx.beginPath(); ctx.moveTo(center.x, center.y); ctx.lineTo(nose.x, nose.y);
             ctx.strokeStyle = "#ffffff99"; ctx.lineWidth = 2; ctx.stroke();
         }
+
+        return `OBJ: ${renderedObjects} / ${totalObjects}, SHP: ${renderedShapes} / ${totalShapes}, RPS: ${renderedRopes} / ${totalRopes}`;
     }
 }

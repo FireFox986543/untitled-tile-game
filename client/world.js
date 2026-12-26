@@ -5,6 +5,8 @@ class World {
     constructor(seed = 0) {
         this.chunks = new Map();
         this.seed = seed;
+        this.freeObjectsCanvases = [];
+        this.freeObjectsBakingQueue = [];
     }
 
     addChunk(chunk) {
@@ -97,6 +99,47 @@ class World {
         }
     }
 
+    update() {
+        if (this.freeObjectsBakingQueue.length > 0) {
+            const obj = this.freeObjectsBakingQueue.shift();
+            const canvas = new OffscreenCanvas(obj.extentsX * 16, obj.extentsY * 16);
+            const ctx = canvas.getContext('2d');
+            const atlas = images.tileAtlas;
+            ctx.imageSmoothingEnabled = false;
+            this.freeObjectsCanvases[obj.id] = {
+                canvas: canvas,
+                ctx: ctx,
+                extentsX: obj.extentsX,
+                extentsY: obj.extentsY,
+            };
+
+            for (let y = 0; y < obj.extentsY; y++) {
+                for (let x = 0; x < obj.extentsX; x++) {
+                    const mapY = obj.extentsY - 1 - y;
+                    const i = mapY * obj.extentsX + x;
+
+                    let tileID = obj.map[i];
+
+                    if (tileID === 0)
+                        continue;
+
+                    const upperNeighbour = obj.map[i + obj.extentsX] || 0;
+
+                    tileID = handleTileVariants(
+                        obj.originX + x,
+                        obj.originY + mapY,
+                        tileID,
+                        upperNeighbour
+                    );
+
+                    const clip = TILE_CLIPS[tileID - 1];
+
+                    renderTileInto(ctx, atlas, clip, x, y, 16);
+                }
+            }
+        }
+    }
+
     handleDisconnection(x, y) {
         const n0 = !!getTileProperties(this.getGlobalTileAt(x, y + 1)).solid;
         const n1 = !!getTileProperties(this.getGlobalTileAt(x + 1, y)).solid;
@@ -108,7 +151,9 @@ class World {
             const size = 31;
             const half = Math.floor(size / 2);
             const totalSize = size * size;
-            const solid = new Uint8Array(totalSize);
+
+            const tileCache = new Uint8Array(totalSize);
+            const solidCache = new Uint8Array(totalSize);
             const visited = new Uint8Array(totalSize);
             const bodies = [];
 
@@ -119,17 +164,17 @@ class World {
                 const y = Math.floor(i / size);
 
                 // Consume the origin node
-                solid[i] = 0;
+                solidCache[i] = 0;
                 this.setGlobalTileAt(offsetX + x, offsetY + y, 0);
 
                 // Expand right
                 for (let eX = x + 1; eX < size; eX++) {
                     const thisI = y * size + eX;
 
-                    if (solid[thisI] === 1 && visited[thisI] === 1) {
+                    if (solidCache[thisI] === 1 && visited[thisI] === 1) {
                         width++;
                         // Consume this one, as this is also guaranteed
-                        solid[thisI] = 0;
+                        solidCache[thisI] = 0;
                         this.setGlobalTileAt(offsetX + eX, offsetY + y, 0);
                     }
                     else
@@ -144,7 +189,7 @@ class World {
                     for (let eX = 0; eX < width; eX++) {
                         const thisI = eY * size + x + eX;
 
-                        if (!(solid[thisI] === 1 && visited[thisI] === 1)) {
+                        if (!(solidCache[thisI] === 1 && visited[thisI] === 1)) {
                             stop = true;
                             break;
                         }
@@ -155,26 +200,29 @@ class World {
 
                     // If we moved right here, then we can consume this column too
                     for (let r = 0; r < width; r++) {
-                        solid[eY * size + x + r] = 0;
+                        solidCache[eY * size + x + r] = 0;
                         this.setGlobalTileAt(offsetX + x + r, offsetY + eY, 0);
                     }
 
                     height++;
                 }
 
-                bodies.push({ x: offsetX + x, y: offsetY + y, w: width, h: height });
+                bodies.bodies.push({ x: offsetX + x, y: offsetY + y, w: width, h: height });
                 return width;
             }
 
             for (let ix = 0; ix < size; ix++) {
                 for (let iy = 0; iy < size; iy++) {
                     const i = iy * size + ix;
-                    solid[i] = getTileProperties(this.getGlobalTileAt(ix - half + x, iy - half + y)).solid ? 1 : 0;
+                    const tile = this.getGlobalTileAt(ix - half + x, iy - half + y);
+                    solidCache[i] = getTileProperties(tile).solid ? 1 : 0;
+                    tileCache[i] = tile;
                 }
             }
 
             const center = half * size + half;
-            solid[center] = 0;
+            solidCache[center] = 0;
+            tileCache[center] = 0;
             let reachedBoundary = false;
 
             const floodFill = (i) => {
@@ -183,7 +231,7 @@ class World {
                     return;
                 }
 
-                if (solid[i] === 0 || visited[i] === 1)
+                if (solidCache[i] === 0 || visited[i] === 1)
                     return;
 
                 visited[i] = 1;
@@ -201,22 +249,64 @@ class World {
                 if (!first)
                     visited.fill(0);
 
-                if (solid[c] === 1) {
+                if (solidCache[c] === 1) {
                     floodFill(c);
 
                     if (!reachedBoundary) {
                         const startX = -half + x;
                         const startY = -half + y;
-                        const thisBodies = [];
+                        const thisBody = {
+                            bodies: [],
+                            originX: Infinity,
+                            originY: Infinity,
+                            extentsX: -Infinity,
+                            extentsY: -Infinity,
+                        };
 
                         for (let i = 0; i < totalSize; i++) {
-                            if (visited[i] === 1 && solid[i] === 1) {
-                                i += greedy(i, startX, startY, thisBodies) - 1;
+                            if (visited[i] === 1 && solidCache[i] === 1) {
+                                i += greedy(i, startX, startY, thisBody);
                             }
                         }
 
-                        if (thisBodies.length > 0)
-                            bodies.push(thisBodies);
+                        if (thisBody.bodies.length > 0) {
+                            const startX = x - half;
+                            const startY = y - half;
+                            let minX = Infinity;
+                            let minY = Infinity;
+                            let maxX = -Infinity;
+                            let maxY = -Infinity;
+
+                            thisBody.bodies.forEach(body => {
+                                const localX = body.x - startX;
+                                const localY = body.y - startY;
+
+                                minX = Math.min(minX, localX);
+                                minY = Math.min(minY, localY);
+                                maxX = Math.max(maxX, localX + body.w);
+                                maxY = Math.max(maxY, localY + body.h);
+                            });
+
+                            thisBody.originX = minX;
+                            thisBody.originY = minY;
+                            thisBody.extentsX = maxX - minX;
+                            thisBody.extentsY = maxY - minY;
+
+                            thisBody.map = new Uint8Array(thisBody.extentsX * thisBody.extentsY);
+
+                            for (let y = 0; y < thisBody.extentsY; y++) {
+                                for (let x = 0; x < thisBody.extentsX; x++) {
+                                    const mapI = (thisBody.originY + y) * size + thisBody.originX + x;
+
+                                    if (visited[mapI] === 1) {
+                                        thisBody.map[y * thisBody.extentsX + x] = tileCache[mapI];
+                                        tileCache[mapI] = 0;
+                                    }
+                                }
+                            }
+
+                            bodies.push(thisBody);
+                        }
                     }
 
                     reachedBoundary = false;
@@ -224,15 +314,21 @@ class World {
                 }
             });
 
+            console.log(bodies);
             if (bodies.length === 0)
                 return;
 
             bodies.forEach(b => {
+                console.log(b);
+
+                if (!b.map || !b.bodies)
+                    return;
+
                 let totalArea = 0;
                 let cx = 0;
                 let cy = 0;
 
-                for (const o of b) {
+                for (const o of b.bodies) {
                     const w = o.w;
                     const h = o.h;
                     const area = w * h;
@@ -245,19 +341,37 @@ class World {
                 cx /= totalArea;
                 cy /= totalArea;
 
-                const parts = b.map(o => ({
+                const parts = b.bodies.map(o => ({
                     x: o.x + o.w * 0.5 - cx,
                     y: o.y + o.h * 0.5 - cy,
                     w: o.w,
                     h: o.h
                 }));
 
-                return scene.physicsWorld.createCompound({
+                const obj = scene.physicsWorld.createCompound({
                     x: cx,
                     y: cy,
                     parts,
                     mass: totalArea,
                     bodyType: "dynamic"
+                });
+
+                obj.canvasId = this.freeObjectsCanvases.length + this.freeObjectsBakingQueue.length;
+                const textureLeft = x - half + b.originX;
+                const textureBottom = y - half + b.originY;
+                const textureTop = textureBottom + b.extentsY;
+                const textureOffsetX = textureLeft - cx;
+                const textureOffsetY = cy - textureTop;
+                obj.textureOffsetX = textureOffsetX;
+                obj.textureOffsetY = textureOffsetY;
+
+                this.freeObjectsBakingQueue.push({
+                    id: obj.canvasId,
+                    map: b.map,
+                    originX: b.originX,
+                    originY: b.originY,
+                    extentsX: b.extentsX,
+                    extentsY: b.extentsY,
                 });
             });
         }

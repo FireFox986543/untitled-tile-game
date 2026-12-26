@@ -60,7 +60,6 @@ function renderChunk(rc) {
 
     c.clearRect(0, 0, cachedChunkSize, cachedChunkSize);
 
-    i = 0;
     for (let y = 0; y < size; y++) {
         for (let x = 0; x < size; x++) {
             const globalX = rc.x * size + x;
@@ -76,11 +75,14 @@ function renderChunk(rc) {
             const clip = TILE_CLIPS[tileID - 1];
 
             //c.filter = `brightness(${Math.random() * 100}%)`;
-            c.drawImage(atlas, clip.x, clip.y, 16, 16, x * drawSize, y * drawSize, drawSize, drawSize);
+            renderTileInto(c, atlas, clip, x, y, drawSize);
         }
 
         // c.filter = 'none';
     }
+}
+function renderTileInto(ctx, atlas, clip, x, y, drawSize) {
+    ctx.drawImage(atlas, clip.x, clip.y, 16, 16, x * drawSize, y * drawSize, drawSize, drawSize);
 }
 function specialMod(a, b) {
     return ((a % b) + b) % b;

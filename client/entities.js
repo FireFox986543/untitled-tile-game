@@ -127,11 +127,11 @@ class PlayerEntity extends Entity {
             const verticalInput =
                 (getKey(KeyCode.KeyW) ? 1 : 0) +
                 (getKey(KeyCode.KeyS) ? -1 : 0);
-            const targetVerticalVelocity = verticalInput * 2;
+            const targetVerticalVelocity = verticalInput * 4;
             const verticalAcceleration = clamp(
                 (targetVerticalVelocity - body.vy) * 10,
-                -30,
-                30
+                -60,
+                60
             );
 
             body.applyForce({ x: 0, y: mass * verticalAcceleration });

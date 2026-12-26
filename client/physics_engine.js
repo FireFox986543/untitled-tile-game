@@ -92,6 +92,7 @@ Object.defineProperties(RigidBody2D.prototype, {
 });
 function attachBodyAPI(b) {
     Object.setPrototypeOf(b, RigidBody2D.prototype);
+    b.collisionsEnabled = true;
     const fixedRotation = !!b.fixedRotation;
     delete b.fixedRotation;
     b._fixedRotation = fixedRotation;
@@ -668,7 +669,7 @@ function notifyTileTerrainChanged(change = {}) {
 function collectContacts(phase = "velocity") {
     const contactStart = performance.now();
     if (staticBVHDirty) buildStaticBVH();
-    const dynamicBodies = bodies.filter(b => !b.isStatic);
+    const dynamicBodies = bodies.filter(b => !b.isStatic && b.collisionsEnabled);
     const cells = new Map(), aabbs = new Array(dynamicBodies.length);
     for (let i = 0; i < dynamicBodies.length; i++) {
         const b = dynamicBodies[i], aabb = getAABB(b); aabbs[i] = aabb;
