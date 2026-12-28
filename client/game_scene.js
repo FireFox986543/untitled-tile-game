@@ -35,6 +35,8 @@ class GameScene extends Scene {
         this.brush = 0;
 
         this.DEBUG = false;
+
+        this.pendingRopeAnchor = null;
     }
 
     gameLoop(dt) {
@@ -69,7 +71,10 @@ class GameScene extends Scene {
                 this.brush = Math.max(this.brush - 1, 0);
 
             let selectedTile = new Vector2(Math.floor(revTranslateX(mousePosition.x)), Math.floor(revTranslateY(mousePosition.y)));
-            if (getMouseButton(0)) {
+            if (getMouseButtonDown(0) && this.handleRopeClick(revTranslatePoint(mousePosition))) {
+
+            }
+            else if (getMouseButton(0)) {
                 if (this.setTileAt(selectedTile.x, selectedTile.y, this.brush)) {
                     this.physicsWorld.notifyTerrainChanged({
                         x: selectedTile.x,
@@ -511,20 +516,20 @@ class GameScene extends Scene {
 
     renderPhysics() {
         const _isAABBCulled = aabb => {
-            const p1 = translatePoint(aabb.minX, aabb.minY);
-            const p2 = translatePoint(aabb.maxX, aabb.maxY);
+            const p1 = translatePoint(new Vector2(aabb.minX, aabb.minY));
+            const p2 = translatePoint(new Vector2(aabb.maxX, aabb.maxY));
 
-            const p = {
-                x: Math.min(p1.x, p2.x),
-                y: Math.min(p1.y, p2.y)
+            const minX = Math.min(p1.x, p2.x);
+            const minY = Math.min(p1.y, p2.y);
+            const width = Math.abs(p2.x - p1.x);
+            const height = Math.abs(p2.y - p1.y);
+
+            const center = {
+                x: minX + width / 2,
+                y: minY + height / 2
             };
 
-            const e = {
-                width: Math.abs(p2.x - p1.x),
-                height: Math.abs(p2.y - p1.y)
-            };
-
-            return /*isCulled(p, e)*/ false;
+            return isCulled(center, { width, height });
         };
         const _isCulled = b => b.noRender || _isAABBCulled(this.physicsWorld.getAABB(b));
 
@@ -629,8 +634,8 @@ class GameScene extends Scene {
                         data.canvas,
                         b.textureOffsetX * oneTileScreenSize,
                         b.textureOffsetY * oneTileScreenSize,
-                        data.extentsX * oneTileScreenSize,
-                        data.extentsY * oneTileScreenSize
+                        data.extentsX * oneTileScreenSize + 1,
+                        data.extentsY * oneTileScreenSize + 1
                     );
 
                     ctx.restore();
@@ -685,5 +690,62 @@ class GameScene extends Scene {
         }
 
         return `OBJ: ${renderedObjects} / ${totalObjects}, SHP: ${renderedShapes} / ${totalShapes}, RPS: ${renderedRopes} / ${totalRopes}`;
+    }
+
+    handleRopeClick(worldPoint) {
+        const world = scene.physicsWorld;
+        console.log('RUN');
+
+        const body = world.queryPoint(worldPoint, {
+            includeStatic: true,
+            includeDynamic: true,
+            includeKinematic: true,
+            firstOnly: true,
+            layerMask: Physics2D.CollisionMask.All & (~Physics2D.CollisionLayer.PLAYER)
+        });
+
+        console.log(body);
+        if (!body) return false;
+
+        // First click: remember the selected body and its local attachment point.
+        if (!scene.pendingRopeAnchor) {
+            scene.pendingRopeAnchor = {
+                body,
+                localPoint: body.getLocalPoint(worldPoint)
+            };
+
+            return true;
+        }
+
+        // Don't attach a rope to the same body twice.
+        if (scene.pendingRopeAnchor.body === body) return false;
+
+        // Recover the first attachment's current world position.
+        const pointA = scene.pendingRopeAnchor.body.getWorldPoint(
+            scene.pendingRopeAnchor.localPoint
+        );
+
+        // Avoid the engine's minimum rope-length restriction.
+        const distance = Math.hypot(
+            worldPoint.x - pointA.x,
+            worldPoint.y - pointA.y
+        );
+
+        if (distance < 8 / Physics2D.pixelsPerUnit) return false;
+
+        const rope = world.createRope(
+            scene.pendingRopeAnchor.body,
+            pointA,
+            body,
+            worldPoint
+        );
+
+        scene.cancelRopeCreation();
+
+        return rope;
+    }
+
+    cancelRopeCreation() {
+        scene.pendingRopeAnchor = null;
     }
 }

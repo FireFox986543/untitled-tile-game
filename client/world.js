@@ -100,8 +100,8 @@ class World {
     }
 
     update() {
-        if (this.freeObjectsBakingQueue.length > 0) {
-            const obj = this.freeObjectsBakingQueue.shift();
+        let obj;
+        while ((obj = this.freeObjectsBakingQueue.shift()) !== undefined) {
             const canvas = new OffscreenCanvas(obj.extentsX * 16, obj.extentsY * 16);
             const ctx = canvas.getContext('2d');
             const atlas = images.tileAtlas;
@@ -141,10 +141,10 @@ class World {
     }
 
     handleDisconnection(x, y) {
-        const n0 = !!getTileProperties(this.getGlobalTileAt(x, y + 1)).solid;
-        const n1 = !!getTileProperties(this.getGlobalTileAt(x + 1, y)).solid;
-        const n2 = !!getTileProperties(this.getGlobalTileAt(x, y - 1)).solid;
-        const n3 = !!getTileProperties(this.getGlobalTileAt(x - 1, y)).solid;
+        const n0 = !!getTileProperties(this.getGlobalTileAt(x, y + 1)).detach;
+        const n1 = !!getTileProperties(this.getGlobalTileAt(x + 1, y)).detach;
+        const n2 = !!getTileProperties(this.getGlobalTileAt(x, y - 1)).detach;
+        const n3 = !!getTileProperties(this.getGlobalTileAt(x - 1, y)).detach;
 
         // Atleast it has 2 connections, we can check if it did remove something
         if (n0 + n1 + n2 + n3 >= 2) {
@@ -153,7 +153,7 @@ class World {
             const totalSize = size * size;
 
             const tileCache = new Uint8Array(totalSize);
-            const solidCache = new Uint8Array(totalSize);
+            const detachableCache = new Uint8Array(totalSize);
             const visited = new Uint8Array(totalSize);
             const bodies = [];
 
@@ -164,17 +164,17 @@ class World {
                 const y = Math.floor(i / size);
 
                 // Consume the origin node
-                solidCache[i] = 0;
+                detachableCache[i] = 0;
                 this.setGlobalTileAt(offsetX + x, offsetY + y, 0);
 
                 // Expand right
                 for (let eX = x + 1; eX < size; eX++) {
                     const thisI = y * size + eX;
 
-                    if (solidCache[thisI] === 1 && visited[thisI] === 1) {
+                    if (detachableCache[thisI] === 1 && visited[thisI] === 1) {
                         width++;
                         // Consume this one, as this is also guaranteed
-                        solidCache[thisI] = 0;
+                        detachableCache[thisI] = 0;
                         this.setGlobalTileAt(offsetX + eX, offsetY + y, 0);
                     }
                     else
@@ -189,7 +189,7 @@ class World {
                     for (let eX = 0; eX < width; eX++) {
                         const thisI = eY * size + x + eX;
 
-                        if (!(solidCache[thisI] === 1 && visited[thisI] === 1)) {
+                        if (!(detachableCache[thisI] === 1 && visited[thisI] === 1)) {
                             stop = true;
                             break;
                         }
@@ -200,7 +200,7 @@ class World {
 
                     // If we moved right here, then we can consume this column too
                     for (let r = 0; r < width; r++) {
-                        solidCache[eY * size + x + r] = 0;
+                        detachableCache[eY * size + x + r] = 0;
                         this.setGlobalTileAt(offsetX + x + r, offsetY + eY, 0);
                     }
 
@@ -215,30 +215,33 @@ class World {
                 for (let iy = 0; iy < size; iy++) {
                     const i = iy * size + ix;
                     const tile = this.getGlobalTileAt(ix - half + x, iy - half + y);
-                    solidCache[i] = getTileProperties(tile).solid ? 1 : 0;
+                    detachableCache[i] = getTileProperties(tile).detach ? 1 : 0;
                     tileCache[i] = tile;
                 }
             }
 
             const center = half * size + half;
-            solidCache[center] = 0;
+            detachableCache[center] = 0;
             tileCache[center] = 0;
             let reachedBoundary = false;
 
-            const floodFill = (i) => {
-                if (i < 0 || i >= totalSize) {
+            const floodFill = (i, x, y) => {
+                if (reachedBoundary || detachableCache[i] === 0 || visited[i] === 1)
+                    return;
+
+                if (x <= 0 || x >= size - 1 || y <= 0 || y >= size - 1) {
                     reachedBoundary = true;
+                    console.log('Reached boundary at: ' + x + ', ' + y);
                     return;
                 }
 
-                if (solidCache[i] === 0 || visited[i] === 1)
-                    return;
-
                 visited[i] = 1;
-                floodFill(i + 1); // Right
-                floodFill(i - 1); // Left
-                floodFill(i + size); // Up
-                floodFill(i - size); // Down
+
+                // X and Y coords are just to keep track of boundaries
+                floodFill(i + 1, x + 1, y); // Right
+                floodFill(i - 1, x - 1, y); // Left
+                floodFill(i + size, x, y + 1); // Up
+                floodFill(i - size, x, y - 1); // Down
             };
 
             // Upper, right, bottom and left neighbours to check
@@ -249,8 +252,11 @@ class World {
                 if (!first)
                     visited.fill(0);
 
-                if (solidCache[c] === 1) {
-                    floodFill(c);
+                if (detachableCache[c] === 1) {
+                    const floodFillX = c % size;
+                    const floodFillY = Math.floor(c / size);
+
+                    floodFill(c, floodFillX, floodFillY);
 
                     if (!reachedBoundary) {
                         const startX = -half + x;
@@ -264,7 +270,7 @@ class World {
                         };
 
                         for (let i = 0; i < totalSize; i++) {
-                            if (visited[i] === 1 && solidCache[i] === 1) {
+                            if (visited[i] === 1 && detachableCache[i] === 1) {
                                 i += greedy(i, startX, startY, thisBody);
                             }
                         }
@@ -501,39 +507,40 @@ const TILES = Object.freeze({
     BORDER_TILE: 255,
 });
 const TILEPROPERTIES = Object.freeze({
-    [TILES.AIR]: { solid: false, breakable: false },
-    [TILES.STONE]: { solid: true, breakable: true },
-    [TILES.COBBLE_STONE]: { solid: true, breakable: true },
-    [TILES.DIRT]: { solid: true, breakable: true },
-    [TILES.GRASS]: { solid: true, breakable: true },
-    [TILES.SAND]: { solid: true, breakable: true },
-    [TILES.LOG1]: { solid: true, breakable: true },
-    [TILES.PLANK1]: { solid: true, breakable: true },
-    [TILES.LEAVES1]: { solid: false, breakable: true },
-    [TILES.LOG2]: { solid: true, breakable: true },
-    [TILES.PLANK2]: { solid: true, breakable: true },
-    [TILES.LEAVES2]: { solid: false, breakable: true },
-    [TILES.WATER]: { solid: false, breakable: false },
-    [TILES.LAVA]: { solid: false, breakable: false },
-    [TILES.OBSIDIAN]: { solid: true, breakable: true },
-    [TILES.TULIP]: { solid: false, breakable: true },
-    [TILES.CACTUS]: { solid: false, breakable: true },
-    [TILES.DEAD_PLANT]: { solid: false, breakable: true },
-    [TILES.ANCIENT_THINGY]: { solid: true, breakable: true },
-    [TILES.ANCIENT_THINGY2]: { solid: true, breakable: true },
-    [TILES.DARK_BRICKS]: { solid: true, breakable: true },
-    [TILES.DIAMOND_ORE]: { solid: true, breakable: true },
-    [TILES.SANDSTONE]: { solid: true, breakable: true },
-    [TILES.SHORT_GRASS]: { solid: false, breakable: true },
-    [TILES.LADDER]: { solid: false, breakable: true, climbable: true },
-    [TILES.BOULDERS]: { solid: false, breakable: true, },
-    [TILES.DRY_GRASS]: { solid: false, breakable: true, },
-    [TILES.TORCH]: { solid: false, breakable: true, },
-    [TILES.BASEROCK]: { solid: true, breakable: false, },
+    [TILES.AIR]: { solid: false, breakable: false, detach: false, },
+    [TILES.STONE]: { solid: true, breakable: true, detach: true, },
+    [TILES.COBBLE_STONE]: { solid: true, breakable: true, detach: true, },
+    [TILES.DIRT]: { solid: true, breakable: true, detach: true, },
+    [TILES.GRASS]: { solid: true, breakable: true, detach: true, },
+    [TILES.SAND]: { solid: true, breakable: true, detach: true, },
+    [TILES.LOG1]: { solid: true, breakable: true, detach: true, },
+    [TILES.PLANK1]: { solid: true, breakable: true, detach: true, },
+    [TILES.LEAVES1]: { solid: false, breakable: true, detach: true, },
+    [TILES.LOG2]: { solid: true, breakable: true, detach: true, },
+    [TILES.PLANK2]: { solid: true, breakable: true, detach: true, },
+    [TILES.LEAVES2]: { solid: false, breakable: true, detach: true, },
+    [TILES.WATER]: { solid: false, breakable: false, detach: false, },
+    [TILES.LAVA]: { solid: false, breakable: false, detach: false, },
+    [TILES.OBSIDIAN]: { solid: true, breakable: true, detach: true, },
+    [TILES.TULIP]: { solid: false, breakable: true, detach: false, },
+    [TILES.CACTUS]: { solid: false, breakable: true, detach: false, },
+    [TILES.DEAD_PLANT]: { solid: false, breakable: true, detach: false, },
+    [TILES.ANCIENT_THINGY]: { solid: true, breakable: true, detach: true, },
+    [TILES.ANCIENT_THINGY2]: { solid: true, breakable: true, detach: true, },
+    [TILES.DARK_BRICKS]: { solid: true, breakable: true, detach: true, },
+    [TILES.DIAMOND_ORE]: { solid: true, breakable: true, detach: true, },
+    [TILES.SANDSTONE]: { solid: true, breakable: true, detach: true, },
+    [TILES.SHORT_GRASS]: { solid: false, breakable: true, detach: false, },
+    [TILES.LADDER]: { solid: false, breakable: true, detach: false, climbable: true },
+    [TILES.BOULDERS]: { solid: false, breakable: true, detach: false, },
+    [TILES.DRY_GRASS]: { solid: false, breakable: true, detach: false, },
+    [TILES.TORCH]: { solid: false, breakable: true, detach: false, },
+    [TILES.BASEROCK]: { solid: true, breakable: false, detach: false, },
 });
 const DEFAULT_TILEPROPERTIES = Object.freeze({
     solid: false,
-    breakable: true
+    breakable: true,
+    detach: false,
 });
 
 // HELPERS

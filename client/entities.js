@@ -52,10 +52,12 @@ class PlayerEntity extends Entity {
             bodyType: "dynamic",
             fixedRotation: true,
             friction: 0.0,
-            restitution: 0
+            restitution: 0,
+            collisionLayer: Physics2D.CollisionLayer.PLAYER,
         });
         this.physicsBody.collideWithRopes = false;
         this.physicsBody.noRender = true;
+        this.physicsBody.layerm
 
         // These points are only used to detect climbable tiles, never for collision or movement resolution.
         this.ladderProbePoints = [

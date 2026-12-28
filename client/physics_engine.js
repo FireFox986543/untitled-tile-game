@@ -12,7 +12,7 @@ const POSITION_ITERATIONS = 4;
 // Restitution is measured in world units/second (96 px = 1 unit).
 // 0.365 units/s corresponds to the former 35 px/s low-speed bounce cutoff.
 const RESTITUTION_VELOCITY_THRESHOLD = 35 / PIXELS_PER_UNIT;
-const GRID_CELL_SIZE = 180 / PX;
+const GRID_CELL_SIZE = 4;
 let broadphasePairs = 0, narrowphaseTests = 0;
 let debugCells = new Map(), staticMode = false;
 const perf = { step: 0, contacts: 0, broadphase: 0, narrowphase: 0, broadphasePosition: 0, narrowphasePosition: 0, solver: 0, ropes: 0, render: 0, cells: 0, substeps: 1 };
@@ -21,6 +21,47 @@ const contactCache = new Map();
 let dynamicSpatialHash = new Map(), dynamicBodiesSnapshot = [];
 const RECOVERY_POSITION = { x: 400 / PX, y: 100 / PX };
 const COLORS = ["#4da6dc", "#e6a04b", "#6fc18c", "#b58ae5", "#e17682", "#dfca62"];
+
+// Collision layers are category bitfields, matching Unity's layer-mask model.
+// A pair collides only when both objects include the other's category in their mask.
+const COLLISION_LAYER_TERRAIN = 1 << 0;
+const COLLISION_LAYER_PLAYER = 1 << 1;
+const COLLISION_LAYER_OBJECTS = 1 << 2;
+const COLLISION_LAYER_DEFAULT = COLLISION_LAYER_OBJECTS;
+const COLLISION_MASK_ALL = 0xFFFFFFFF;
+const TERRAIN_COLLISION_FILTER = {
+    collisionLayer: COLLISION_LAYER_TERRAIN,
+    collisionMask: COLLISION_MASK_ALL
+};
+function normalizeCollisionBits(value, fallback) {
+    if (value == null) return fallback >>> 0;
+    const n = Number(value);
+    return Number.isFinite(n) ? (Math.trunc(n) >>> 0) : (fallback >>> 0);
+}
+function collisionFilterAllows(a, b) {
+    const aLayer = normalizeCollisionBits(a?.collisionLayer, COLLISION_LAYER_DEFAULT);
+    const aMask = normalizeCollisionBits(a?.collisionMask, COLLISION_MASK_ALL);
+    const bLayer = normalizeCollisionBits(b?.collisionLayer, COLLISION_LAYER_DEFAULT);
+    const bMask = normalizeCollisionBits(b?.collisionMask, COLLISION_MASK_ALL);
+    return (aMask & bLayer) !== 0 && (bMask & aLayer) !== 0;
+}
+function setCollisionFilter(target, layer, mask) {
+    if (!target) return target;
+    if (layer !== undefined) target.collisionLayer = normalizeCollisionBits(layer, COLLISION_LAYER_DEFAULT);
+    if (mask !== undefined) target.collisionMask = normalizeCollisionBits(mask, COLLISION_MASK_ALL);
+    contactCache.clear();
+    if (target.isStatic) staticBVHDirty = true;
+    wakeBody(target);
+    return target;
+}
+function normalizePartCollisionFilter(part) {
+    const layer = part.collisionLayer ?? part.layer;
+    const mask = part.collisionMask ?? part.mask;
+    return {
+        ...(layer == null ? {} : { collisionLayer: normalizeCollisionBits(layer, COLLISION_LAYER_DEFAULT) }),
+        ...(mask == null ? {} : { collisionMask: normalizeCollisionBits(mask, COLLISION_MASK_ALL) })
+    };
+}
 let bodies = [], ropes = [], staticColliders = [], staticBVH = null, staticBVHDirty = true, nextId = 1, nextStaticId = 1;
 let ropeCreation = null, nextRopeId = 1;
 let paused = false, accumulator = 0, lastTime = 0;
@@ -28,7 +69,6 @@ let drag = null, pan = null, spaceDown = false;
 let viewWidth = 800, viewHeight = 500, pixelRatio = 1;
 let frameCounter = 0, fpsTimer = 0;
 
-//const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 const dot = (a, b) => a.x * b.x + a.y * b.y;
 const cross = (a, b) => a.x * b.y - a.y * b.x;
 const crossSV = (s, v) => ({ x: -s * v.y, y: s * v.x });
@@ -73,6 +113,15 @@ RigidBody2D.prototype.setStatic = function (value = true) { setBodyStatic(this, 
 RigidBody2D.prototype.setKinematic = function (value = true) { setBodyType(this, value ? "kinematic" : "dynamic"); return this; };
 RigidBody2D.prototype.setBodyType = function (type) { setBodyType(this, type); return this; };
 RigidBody2D.prototype.setFixedRotation = function (value = true) { setBodyFixedRotation(this, value); return this; };
+RigidBody2D.prototype.setCollisionFilter = function (layer, mask) { return setCollisionFilter(this, layer, mask); };
+RigidBody2D.prototype.setPartCollisionFilter = function (index, layer, mask) {
+    if (this.type !== "compound") throw new TypeError("setPartCollisionFilter is only available on compound bodies.");
+    const part = this.parts[index];
+    if (!part) throw new RangeError("Compound part index is out of range.");
+    if (layer !== undefined) part.collisionLayer = normalizeCollisionBits(layer, this.collisionLayer);
+    if (mask !== undefined) part.collisionMask = normalizeCollisionBits(mask, this.collisionMask);
+    contactCache.clear(); wakeBody(this); return this;
+};
 RigidBody2D.prototype.wakeUp = function () { wakeBody(this); return this; };
 RigidBody2D.prototype.sleep = function () { if (!this.isStatic && !this.isKinematic) { this.sleeping = true; this.sleepTime = .5; this.vx = this.vy = this.omega = 0; this.forceX = this.forceY = this.torque = 0; } return this; };
 RigidBody2D.prototype.getWorldPoint = function (local) { return localToWorld(this, local); };
@@ -93,6 +142,8 @@ Object.defineProperties(RigidBody2D.prototype, {
 function attachBodyAPI(b) {
     Object.setPrototypeOf(b, RigidBody2D.prototype);
     b.collisionsEnabled = true;
+    b.collisionLayer = normalizeCollisionBits(b.collisionLayer, COLLISION_LAYER_DEFAULT);
+    b.collisionMask = normalizeCollisionBits(b.collisionMask, COLLISION_MASK_ALL);
     const fixedRotation = !!b.fixedRotation;
     delete b.fixedRotation;
     b._fixedRotation = fixedRotation;
@@ -160,7 +211,8 @@ function makeCompound(x, y, parts, mass, color, restitution = 0.15, friction = 0
     // define a uniform density; offsets are shifted so the body origin is its COM.
     const clean = parts.map(p => ({
         x: Number(p.x) || 0, y: Number(p.y) || 0,
-        w: Math.max(.005, Number(p.w) || .01), h: Math.max(.005, Number(p.h) || .01)
+        w: Math.max(.005, Number(p.w) || .01), h: Math.max(.005, Number(p.h) || .01),
+        ...normalizePartCollisionFilter(p)
     }));
     let totalArea = 0, cx = 0, cy = 0;
     for (const p of clean) {
@@ -266,6 +318,8 @@ function getColliders(b) {
         id: b.id, type: "box", x: localToWorld(b, { x: part.x, y: part.y }).x,
         y: localToWorld(b, { x: part.x, y: part.y }).y, w: part.w, h: part.h,
         angle: b.angle, _parent: b, _partIndex: index,
+        collisionLayer: normalizeCollisionBits(part.collisionLayer, b.collisionLayer),
+        collisionMask: normalizeCollisionBits(part.collisionMask, b.collisionMask),
         restitution: b.restitution, friction: b.friction
     }));
 }
@@ -553,6 +607,69 @@ function queryStaticBVH(aabb, out) {
     }
     return out;
 }
+// Exact point test in a shape's local coordinate space. Compound rigid bodies
+// are tested part-by-part so empty gaps inside their aggregate AABB do not hit.
+function shapeContainsPoint(shape, point, epsilon = 1e-8, layerMask = COLLISION_MASK_ALL) {
+    const local = worldToLocal(shape, point);
+    if (shape.type === "compound") {
+        for (const part of shape.parts) {
+            const partLayer = normalizeCollisionBits(part.collisionLayer, shape.collisionLayer);
+            if ((partLayer & layerMask) === 0) continue;
+            if (Math.abs(local.x - part.x) <= part.w * .5 + epsilon &&
+                Math.abs(local.y - part.y) <= part.h * .5 + epsilon) return true;
+        }
+        return false;
+    }
+    if ((normalizeCollisionBits(shape.collisionLayer, COLLISION_LAYER_DEFAULT) & layerMask) === 0) return false;
+    if (shape.type === "circle") {
+        const r = shape.radius + epsilon;
+        return local.x * local.x + local.y * local.y <= r * r;
+    }
+    return Math.abs(local.x) <= shape.w * .5 + epsilon &&
+        Math.abs(local.y) <= shape.h * .5 + epsilon;
+}
+function queryPoint(point, options = {}) {
+    const x = Number(point?.x), y = Number(point?.y);
+    if (!Number.isFinite(x) || !Number.isFinite(y))
+        throw new TypeError("queryPoint requires a finite world-space point { x, y }.");
+
+    const includeStatic = options.includeStatic !== false;
+    const includeDynamic = options.includeDynamic !== false;
+    const includeKinematic = options.includeKinematic !== false;
+    const firstOnly = options.firstOnly === true;
+    const epsilon = Math.max(0, Number.isFinite(options.epsilon) ? options.epsilon : 1e-8);
+    const layerMask = normalizeCollisionBits(options.layerMask, COLLISION_MASK_ALL);
+    const pointAABB = { minX: x - epsilon, maxX: x + epsilon, minY: y - epsilon, maxY: y + epsilon };
+    const hits = new Set();
+
+    // The dynamic spatial hash is rebuilt during simulation substeps and can
+    // be stale between them. Point queries are infrequent, so scan live body
+    // AABBs here to guarantee correct results at the exact current positions.
+    if (includeDynamic || includeKinematic) {
+        for (const body of bodies) {
+            if (body.isStatic || (body.isKinematic ? !includeKinematic : !includeDynamic)) continue;
+            if (!body.collisionsEnabled || !overlapsAABB(pointAABB, getAABB(body))) continue;
+            if (shapeContainsPoint(body, { x, y }, epsilon, layerMask)) hits.add(body);
+        }
+    }
+
+    if (includeStatic) {
+        if (staticBVHDirty) buildStaticBVH();
+        const entries = queryStaticBVH(pointAABB, []);
+        for (const entry of entries) {
+            if (entry.owner?.collisionsEnabled === false) continue;
+            if (shapeContainsPoint(entry.shape, { x, y }, epsilon, layerMask)) hits.add(entry.owner);
+        }
+    }
+
+    // Return bodies in reverse creation order (last-created first), which is
+    // a useful default for picking overlapping game objects. Static colliders
+    // follow rigid bodies because they are maintained in a separate collection.
+    const result = [];
+    for (let i = bodies.length - 1; i >= 0; i--) if (hits.has(bodies[i])) result.push(bodies[i]);
+    for (let i = staticColliders.length - 1; i >= 0; i--) if (hits.has(staticColliders[i])) result.push(staticColliders[i]);
+    return firstOnly ? (result[0] || null) : result;
+}
 function queryDynamicBodies(aabb, out = []) {
     if (!dynamicSpatialHash.size) return out;
     const minX = Math.floor(aabb.minX / GRID_CELL_SIZE), maxX = Math.floor(aabb.maxX / GRID_CELL_SIZE);
@@ -707,14 +824,18 @@ function collectContacts(phase = "velocity") {
     const narrowphaseStart = performance.now(), contacts = [];
     if (groundEnabled) for (const body of dynamicBodies) {
         const colliders = getColliders(body);
-        for (let k = 0; k < colliders.length; k++)for (const c of collideGround(colliders[k])) {
-            c.a = body; c.key = `dyn:${body.id}:${k}|ground:world`; contacts.push(c);
+        for (let k = 0; k < colliders.length; k++) {
+            if (!collisionFilterAllows(colliders[k], TERRAIN_COLLISION_FILTER)) continue;
+            for (const c of collideGround(colliders[k])) {
+                c.a = body; c.key = `dyn:${body.id}:${k}|ground:world`; contacts.push(c);
+            }
         }
     }
     for (const [ia, ib] of dynamicPairs) {
         const bodyA = dynamicBodies[ia], bodyB = dynamicBodies[ib];
         const shapesA = getColliders(bodyA), shapesB = getColliders(bodyB);
         for (let a = 0; a < shapesA.length; a++)for (let b = 0; b < shapesB.length; b++) {
+            if (!collisionFilterAllows(shapesA[a], shapesB[b])) continue;
             narrowphaseTests++; const c = collidePair(shapesA[a], shapesB[b]);
             if (c) { c.a = bodyA; c.b = bodyB; c.key = `dyn:${bodyA.id}:${a}|dyn:${bodyB.id}:${b}`; contacts.push(c); }
         }
@@ -722,6 +843,7 @@ function collectContacts(phase = "velocity") {
     for (const pair of staticPairs) {
         const body = dynamicBodies[pair.dynamicIndex], shapeA = getColliders(body), shapeB = pair.entry.shape;
         for (let ia = 0; ia < shapeA.length; ia++) {
+            if (!collisionFilterAllows(shapeA[ia], shapeB)) continue;
             narrowphaseTests++; const c = collidePair(shapeA[ia], shapeB);
             if (c) { c.a = body; c.b = pair.entry.owner; c.key = `dyn:${body.id}:${ia}|static:${pair.entry.key}`; contacts.push(c); }
         }
@@ -729,6 +851,7 @@ function collectContacts(phase = "velocity") {
     for (const pair of terrainPairs) {
         const body = dynamicBodies[pair.dynamicIndex], shapeA = getColliders(body);
         for (let ia = 0; ia < shapeA.length; ia++) {
+            if (!collisionFilterAllows(shapeA[ia], TERRAIN_COLLISION_FILTER)) continue;
             const shapeAABB = getAABB(shapeA[ia]);
             for (const tileRect of pair.rects) {
                 const tileAABB = { minX: tileRect.x - tileRect.w * .5, minY: tileRect.y - tileRect.h * .5, maxX: tileRect.x + tileRect.w * .5, maxY: tileRect.y + tileRect.h * .5 };
@@ -1174,22 +1297,35 @@ function makeStaticEntity(options = {}, type = "box") {
     const entity = {
         id: nextStaticId++, type, x: Number(pos.x) || 0, y: Number(pos.y) || 0, angle: Number(options.angle) || 0,
         friction: clamp(Number(options.friction ?? .9), 0, 3), restitution: clamp(Number(options.restitution ?? .15), 0, 1),
+        collisionLayer: normalizeCollisionBits(options.collisionLayer ?? options.layer, COLLISION_LAYER_DEFAULT),
+        collisionMask: normalizeCollisionBits(options.collisionMask ?? options.mask, COLLISION_MASK_ALL),
         invMass: 0, invInertia: 0, vx: 0, vy: 0, omega: 0, isStatic: true, sleeping: true, color: options.color || "#71879b"
     };
+    // Static colliders expose the same anchor-space conversion helpers as rigid bodies.
+    entity.getWorldPoint = function (local) { return localToWorld(this, local); };
+    entity.getLocalPoint = function (point) { return worldToLocal(this, point); };
     if (type === "circle") { entity.radius = Math.max(.005, Number(options.radius) || .25); entity.w = entity.h = entity.radius * 2; }
     else if (type === "compound") {
         if (!Array.isArray(options.parts) || !options.parts.length) throw new TypeError("Static compound requires a non-empty parts array.");
-        entity.parts = options.parts.map(part => ({ x: Number(part.x) || 0, y: Number(part.y) || 0, w: Math.max(.005, Number(part.w) || .01), h: Math.max(.005, Number(part.h) || .01) }));
+        entity.parts = options.parts.map(part => ({ x: Number(part.x) || 0, y: Number(part.y) || 0, w: Math.max(.005, Number(part.w) || .01), h: Math.max(.005, Number(part.h) || .01), ...normalizePartCollisionFilter(part) }));
         let ex = 0, ey = 0; for (const part of entity.parts) { ex = Math.max(ex, Math.abs(part.x) + part.w / 2); ey = Math.max(ey, Math.abs(part.y) + part.h / 2); }
         entity.w = ex * 2; entity.h = ey * 2;
     } else {
         entity.type = "box"; entity.w = Math.max(.005, Number(options.size?.x ?? options.width) || 1); entity.h = Math.max(.005, Number(options.size?.y ?? options.height) || 1);
     }
+    entity.setCollisionFilter = function (layer, mask) { setCollisionFilter(this, layer, mask); return this; };
+    entity.setPartCollisionFilter = function (index, layer, mask) {
+        if (this.type !== "compound") throw new TypeError("setPartCollisionFilter is only available on compound colliders.");
+        const part = this.parts[index]; if (!part) throw new RangeError("Compound part index is out of range.");
+        if (layer !== undefined) part.collisionLayer = normalizeCollisionBits(layer, this.collisionLayer);
+        if (mask !== undefined) part.collisionMask = normalizeCollisionBits(mask, this.collisionMask);
+        staticBVHDirty = true; contactCache.clear(); return this;
+    };
     entity.setPosition = function (v) { this.x = Number(v?.x) || 0; this.y = Number(v?.y) || 0; staticBVHDirty = true; contactCache.clear(); return this; };
     entity.setRotation = function (v) { this.angle = Number(v) || 0; staticBVHDirty = true; contactCache.clear(); return this; };
     entity.setSize = function (size) { if (this.type !== "box") throw new TypeError("setSize is only available on box static colliders."); this.w = Math.max(.005, Number(size?.x) || this.w); this.h = Math.max(.005, Number(size?.y) || this.h); staticBVHDirty = true; contactCache.clear(); return this; };
     entity.setRadius = function (radius) { if (this.type !== "circle") throw new TypeError("setRadius is only available on circle static colliders."); this.radius = Math.max(.005, Number(radius) || this.radius); this.w = this.h = this.radius * 2; staticBVHDirty = true; contactCache.clear(); return this; };
-    entity.setParts = function (parts) { if (this.type !== "compound") throw new TypeError("setParts is only available on compound static colliders."); if (!Array.isArray(parts) || !parts.length) throw new TypeError("Static compound requires a non-empty parts array."); this.parts = parts.map(part => ({ x: Number(part.x) || 0, y: Number(part.y) || 0, w: Math.max(.005, Number(part.w) || .01), h: Math.max(.005, Number(part.h) || .01) })); let ex = 0, ey = 0; for (const part of this.parts) { ex = Math.max(ex, Math.abs(part.x) + part.w / 2); ey = Math.max(ey, Math.abs(part.y) + part.h / 2); } this.w = ex * 2; this.h = ey * 2; staticBVHDirty = true; contactCache.clear(); return this; };
+    entity.setParts = function (parts) { if (this.type !== "compound") throw new TypeError("setParts is only available on compound static colliders."); if (!Array.isArray(parts) || !parts.length) throw new TypeError("Static compound requires a non-empty parts array."); this.parts = parts.map(part => ({ x: Number(part.x) || 0, y: Number(part.y) || 0, w: Math.max(.005, Number(part.w) || .01), h: Math.max(.005, Number(part.h) || .01), ...normalizePartCollisionFilter(part) })); let ex = 0, ey = 0; for (const part of this.parts) { ex = Math.max(ex, Math.abs(part.x) + part.w / 2); ey = Math.max(ey, Math.abs(part.y) + part.h / 2); } this.w = ex * 2; this.h = ey * 2; staticBVHDirty = true; contactCache.clear(); return this; };
     entity.destroy = function () { worldAPI.removeStaticCollider(this); return this; };
     Object.defineProperty(entity, "position", { get() { return { x: this.x, y: this.y }; }, set(v) { this.setPosition(v); } });
     Object.defineProperty(entity, "rotation", { get() { return this.angle; }, set(v) { this.setRotation(v); } });
@@ -1212,12 +1348,14 @@ const worldAPI = {
         const b = makeBox(o.x, o.y, Math.max(.005, Number(size.x) || .94), Math.max(.005, Number(size.y) || .68), o.mass, o.color, o.angle, o.restitution, o.friction);
         setBodyType(b, o.bodyType);
         if (o.fixedRotation) setBodyFixedRotation(b, true);
+        setCollisionFilter(b, options.collisionLayer ?? options.layer, options.collisionMask ?? options.mask);
         bodies.push(b); return b;
     },
     createCircle(options = {}) {
         const o = normalizeBodyOptions(options), r = Math.max(.005, Number(options.radius) || .3125);
         const b = makeCircle(o.x, o.y, r, o.mass, o.color, o.restitution, o.friction);
         setBodyType(b, o.bodyType); if (o.fixedRotation) setBodyFixedRotation(b, true);
+        setCollisionFilter(b, options.collisionLayer ?? options.layer, options.collisionMask ?? options.mask);
         bodies.push(b); return b;
     },
     createCompound(options = {}) {
@@ -1226,6 +1364,7 @@ const worldAPI = {
         const b = makeCompound(o.x, o.y, options.parts, o.mass, o.color, o.restitution, o.friction); b.angle = o.angle;
         setBodyType(b, o.bodyType);
         if (o.fixedRotation) setBodyFixedRotation(b, true);
+        setCollisionFilter(b, options.collisionLayer ?? options.layer, options.collisionMask ?? options.mask);
         bodies.push(b); return b;
     },
     createCompoundBody(options = {}) { return this.createCompound(options); },
@@ -1256,9 +1395,21 @@ const worldAPI = {
     getAABB(body) {
         return getAABB(body);
     },
+    // Returns matching body references, newest-created first. layerMask filters
+    // by each hit shape/compound part's collisionLayer. With firstOnly, returns
+    // the first matching body or null instead of an array.
+    queryPoint(point, options = {}) {
+        return queryPoint(point, options);
+    },
 };
 const Physics2D = {
-    version: "0.5.1",
+    version: "0.5.4",
+    CollisionLayer: Object.freeze({
+        TERRAIN: COLLISION_LAYER_TERRAIN,
+        PLAYER: COLLISION_LAYER_PLAYER,
+        OBJECTS: COLLISION_LAYER_OBJECTS
+    }),
+    CollisionMask: Object.freeze({ All: COLLISION_MASK_ALL, None: 0 }),
     // Set false when an external game loop will call world.step(dt) itself.
     autoStep: true,
     RigidBody: RigidBody2D,
